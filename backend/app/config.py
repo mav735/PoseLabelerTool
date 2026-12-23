@@ -7,9 +7,11 @@ ENV_PREFIX = "PLT_"
 
 
 class Config(BaseModel):
-    dataset_dir: Path
-    models_dir: Path
+    datasets_root: Path
+    models_root: Path
     db_url: str
+    catalog_path: Path = Path("datasets.yaml")
+    migrate_default_dataset: str = "default"
     port: int = 8080
     lease_timeout: int = 180
     heartbeat_interval: int = 30
@@ -17,6 +19,9 @@ class Config(BaseModel):
     oracle_threshold: float = 0.3
     dedup_thresh: float = 3.0
     dedup_hash: int = 32
+    sync_enabled: bool = True
+    sync_debounce_seconds: int = 60
+    sync_max_pending: int = 50
 
 
 def load_config(path: str | None = None) -> Config:

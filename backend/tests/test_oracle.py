@@ -1,4 +1,5 @@
-from app.oracle import bbox_iou, kpt_distance, score_image_a, score_image_b
+import pytest
+from app.oracle import bbox_iou, kpt_distance, label_defect, score_image_a, score_image_b
 
 
 def test_bbox_iou():
@@ -47,3 +48,35 @@ def test_score_b_ignores_small_or_lowconf():
     preds = [{"bbox": (100, 100, 20, 20), "conf": 0.9, "kpts": [(130.0, 100.0, 0.9)] * 15}]
     score, _ = score_image_b(gt, preds)
     assert score == 0.0
+
+
+GOOD = "0 0.5 0.5 0.2 0.2 " + " ".join("0.5 0.5 2" for _ in range(15))
+
+
+def _row(col, value):
+    cols = GOOD.split()
+    cols[col] = value
+    return " ".join(cols)
+
+
+@pytest.mark.parametrize("text", [
+    "", "\n\n", GOOD, f"{GOOD}\n\n{GOOD}\n",
+    _row(5, "-0.01"), _row(5, "1.01"), _row(0, "3"), _row(7, "0.5")])
+def test_labels_the_trainer_takes(text):
+    assert label_defect(text) is None
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("0 0.5 0.5 0.2 0.2", "row 1 has 5 columns instead of 50"),
+    (f"{GOOD}\n\n0 0.5", "row 2 has 2 columns instead of 50"),
+    (_row(9, "abc"), "row 1 has something that is not a number"),
+    (_row(9, "nan"), "row 1 has a value that is not finite"),
+    (_row(0, "0.5"), "row 1 has a class that is not a whole number"),
+    (_row(3, "-0.005"), "row 1 has a box of negative size"),
+    (_row(5, "-0.02"), "row 1 has a value outside the image"),
+    (_row(48, "1.02"), "row 1 has a value outside the image"),
+    (_row(1, "1.02"), "row 1 has a value outside the image"),
+    (_row(0, "-1"), "row 1 has a value outside the image"),
+])
+def test_labels_the_trainer_refuses(text, reason):
+    assert label_defect(text) == reason

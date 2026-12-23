@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { fitScale, reset, screenToImage, imageToScreen, zoomAt, panBy, screenVecToImage } from "./transform";
+import { fitScale, reset, screenToImage, imageToScreen, zoomAt, panBy, isZoomed, resized, zoomToBox } from "./transform";
 
 describe("transform", () => {
   it("fitScale contains the image", () => {
@@ -52,7 +52,30 @@ describe("transform", () => {
     expect(br.y).toBeLessThanOrEqual(640.001);
   });
 
-  it("screenVecToImage divides by scale", () => {
-    expect(screenVecToImage({ scale: 2, tx: 5, ty: 5 }, 10, 20)).toEqual({ x: 5, y: 10 });
+  it("zoomToBox centres the box and leaves a quarter free on each side", () => {
+    const t = zoomToBox([300, 200, 340, 300], 640, 640, 640, 640);
+    expect(t.scale).toBeCloseTo(640 / 150);
+    expect(imageToScreen(t, 320, 250)).toEqual({ x: expect.closeTo(320), y: expect.closeTo(320) });
+    expect(isZoomed(t, 640, 640, 640, 640)).toBe(true);
+  });
+
+  it("zoomToBox stays between the full picture and the largest zoom", () => {
+    expect(zoomToBox([0, 0, 640, 640], 640, 640, 640, 640)).toEqual(reset(640, 640, 640, 640));
+    expect(zoomToBox([300, 300, 301, 301], 640, 640, 640, 640).scale).toBe(16);
+  });
+
+  it("resized keeps the full picture full and a zoomed view on the same spot", () => {
+    const from = { w: 640, h: 640 }, to = { w: 320, h: 480 };
+    expect(resized(reset(640, 640, 640, 640), from, to, 640, 640)).toEqual(reset(320, 480, 640, 640));
+    const t = zoomAt(reset(640, 640, 640, 640), 400, 300, 4, 640, 640, 640, 640);
+    const before = screenToImage(t, 320, 320);
+    const after = screenToImage(resized(t, from, to, 640, 640), 160, 240);
+    expect(after.x).toBeCloseTo(before.x);
+    expect(after.y).toBeCloseTo(before.y);
+  });
+
+  it("resized starts from the full picture when the canvas had no size", () => {
+    expect(resized({ scale: 1, tx: 0, ty: 0 }, { w: 0, h: 0 }, { w: 640, h: 640 }, 640, 640))
+      .toEqual(reset(640, 640, 640, 640));
   });
 });
