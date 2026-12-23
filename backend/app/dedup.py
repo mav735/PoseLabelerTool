@@ -1,7 +1,12 @@
 def signature(path, hs=32):
+    """A small grey copy of the image to compare, or None if it cannot be read."""
     import cv2
     import numpy as np
-    img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:                 # dropped by a reviewer since the run started
+        return None
+    img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE) if data.size else None
     if img is None:
         return None
     return cv2.resize(img, (hs, hs), interpolation=cv2.INTER_AREA).astype(np.float32)

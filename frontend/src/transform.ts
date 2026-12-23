@@ -45,6 +45,29 @@ export function panBy(t: Transform, dx: number, dy: number,
   return clampTransform({ scale: t.scale, tx: t.tx + dx, ty: t.ty + dy }, cw, ch, iw, ih);
 }
 
-export function screenVecToImage(t: Transform, dx: number, dy: number) {
-  return { x: dx / t.scale, y: dy / t.scale };
+export function isZoomed(t: Transform, cw: number, ch: number, iw: number, ih: number): boolean {
+  return t.scale > fitScale(cw, ch, iw, ih) * 1.01;
+}
+
+/** The transform that puts this image point in the middle of the canvas. */
+function centredOn(ix: number, iy: number, scale: number, cw: number, ch: number, iw: number, ih: number): Transform {
+  return clampTransform({ scale, tx: cw / 2 - ix * scale, ty: ch / 2 - iy * scale }, cw, ch, iw, ih);
+}
+
+/** Frames a box, with a quarter of its size left free on every side. */
+export function zoomToBox(box: [number, number, number, number],
+                          cw: number, ch: number, iw: number, ih: number): Transform {
+  const bw = Math.max(1, Math.abs(box[2] - box[0])), bh = Math.max(1, Math.abs(box[3] - box[1]));
+  const fit = fitScale(cw, ch, iw, ih);
+  const scale = Math.min(fit * ZOOM_MAX, Math.max(fit * ZOOM_MIN, Math.min(cw / bw, ch / bh) / 1.5));
+  return centredOn((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, scale, cw, ch, iw, ih);
+}
+
+/** The same view on a canvas of another size: same centre, same zoom relative to the full picture. */
+export function resized(t: Transform, from: { w: number; h: number }, to: { w: number; h: number },
+                        iw: number, ih: number): Transform {
+  if (!from.w || !from.h || !t.scale) return reset(to.w, to.h, iw, ih);
+  const c = screenToImage(t, from.w / 2, from.h / 2);
+  const scale = t.scale * fitScale(to.w, to.h, iw, ih) / fitScale(from.w, from.h, iw, ih);
+  return centredOn(c.x, c.y, scale, to.w, to.h, iw, ih);
 }

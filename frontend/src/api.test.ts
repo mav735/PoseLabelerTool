@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { login, lease, submit, imageUrl, isLeased, listDatasets, startDatasetDownload, startModelDownload, startSync } from "./api";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
+import { ApiError, cancelJob, dedupRelease, dedupReleaseOnExit, dedupResolve, explain, getPred, imageUrl, isLeased,
+         lease, listDatasets, listModels, login, startDatasetDownload, startJob, startModelDownload, startResolve,
+         startSync, submit, trashImageUrl, undo } from "./api";
 
 function mockFetchOnce(body: unknown) {
   (globalThis.fetch as unknown) = vi.fn().mockResolvedValue({
@@ -52,40 +54,55 @@ describe("api", () => {
 
   it("listModels GETs /api/models", async () => {
     mockFetchOnce([{ name: "best.pt", path: "best.pt" }]);
-    const { listModels } = await import("./api");
     const r = await listModels();
     expect(r[0].path).toBe("best.pt");
-    expect(globalThis.fetch).toHaveBeenCalledWith("/api/models");
+    expect(globalThis.fetch).toHaveBeenCalledWith("/api/models", expect.anything());
   });
 
-  it("getPred passes the model and returns [] on error", async () => {
-    (globalThis.fetch as unknown) = vi.fn().mockResolvedValue({ ok: false });
-    const { getPred } = await import("./api");
-    expect(await getPred("people-v3", "100", "best.pt")).toEqual([]);
+  it("getPred passes the model, and rejects on error: failing is not seeing nobody", async () => {
+    const f = mockFetchSpy({ detail: "image not found" }, false, 404);
+    await expect(getPred("people-v3", "100", "best.pt")).rejects.toMatchObject({ status: 404 });
+    expect(f.mock.calls[0][0]).toBe("/api/pred/100?dataset=people-v3&model=best.pt");
   });
 
   it("getPred returns [] without calling fetch when model is empty", async () => {
     const fetchSpy = vi.fn();
     (globalThis.fetch as unknown) = fetchSpy;
-    const { getPred } = await import("./api");
     expect(await getPred("people-v3", "100", "")).toEqual([]);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("startJob posts dataset+type+params", async () => {
     mockFetchOnce({ id: 1, status: "queued" });
-    const { startJob } = await import("./api");
     await startJob("people-v3", "oracle", { model: "m.pt" });
     const call = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1];
     expect(JSON.parse(call.body)).toEqual({ dataset: "people-v3", type: "oracle", params: { model: "m.pt" } });
   });
 
-  it("dedupResolve posts the pair and action", async () => {
-    mockFetchOnce({ ok: true });
-    const { dedupResolve } = await import("./api");
-    await dedupResolve(5, "delete");
-    const call = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    expect(JSON.parse(call.body)).toEqual({ pair_id: 5, action: "delete" });
+  it.each<[string, () => Promise<unknown>, string, object]>([
+    ["dedupResolve", () => dedupResolve(5, 7, "delete_keeper"), "/api/dedup/resolve", { pair_id: 5, user_id: 7, action: "delete_keeper" }],
+    ["dedupRelease", () => dedupRelease(5, 7), "/api/dedup/release", { pair_id: 5, user_id: 7 }],
+    ["cancelJob", () => cancelJob(5), "/api/jobs/5/cancel", {}],
+    ["startResolve", () => startResolve("a b"), "/api/datasets/a%20b/resolve", {}],
+    ["undo", () => undo({ dataset: "ds", task: "all", user_id: 7 }), "/api/undo", { dataset: "ds", task: "all", user_id: 7 }],
+  ])("%s posts what the server expects", async (_name, call, path, body) => {
+    const f = mockFetchSpy({ ok: true });
+    await call();
+    expect(f.mock.calls[0][0]).toBe(path);
+    expect(JSON.parse(f.mock.calls[0][1].body)).toEqual(body);
+  });
+
+  it("gives a dedup pair back with a beacon, which outlives the page", async () => {
+    const sendBeacon = vi.fn();
+    vi.stubGlobal("navigator", { sendBeacon });
+    dedupReleaseOnExit(5, 7);
+    vi.unstubAllGlobals();
+    expect(sendBeacon.mock.calls[0][0]).toBe("/api/dedup/release");
+    expect(sendBeacon.mock.calls[0][1].type).toBe("application/json");
+  });
+
+  it("builds the address of a picture in the trash", () => {
+    expect(trashImageUrl("a b", "100")).toBe("/api/trash/image/100?dataset=a%20b");
   });
 
   it("sends the dataset when leasing", async () => {
@@ -144,5 +161,51 @@ describe("api", () => {
   it("throws when a sync is refused", async () => {
     mockFetchSpy({}, false, 409);
     await expect(startSync("busy")).rejects.toThrow();
+  });
+});
+
+describe("failures", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("carry the status and the server's sentence", async () => {
+    mockFetchSpy({ detail: "a sync is already running" }, false, 409);
+    const e = await startSync("busy").catch((x) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e).toMatchObject({ status: 409, detail: "a sync is already running" });
+    expect(explain(e)).toBe("a sync is already running");
+  });
+
+  it("do not show a validation list or an HTML page to the user", async () => {
+    mockFetchSpy({ detail: [{ loc: ["body", "username"], msg: "too long" }] }, false, 422);
+    expect(explain(await login("x").catch((e) => e))).toBe("The server returned an error (422).");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false, status: 502, json: async () => { throw new SyntaxError("<html>"); } }));
+    expect(explain(await login("x").catch((e) => e))).toBe("The server returned an error (502).");
+  });
+
+  it("say so when there is no answer", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const e = await login("x").catch((x) => x);
+    expect(e).toMatchObject({ status: 0 });
+    expect(explain(e)).toBe("The server did not answer.");
+  });
+
+  it("give up on a server that hangs, later for a call that may scan a dataset", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn((_path: string, init: RequestInit) => new Promise((_ok, no) =>
+      init.signal!.addEventListener("abort", () => no(new DOMException("aborted", "AbortError"))))));
+    const caught = vi.fn();
+    void login("x").catch(caught);
+    const leasing = vi.fn();
+    void lease("ds", "all", 1).catch(leasing);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(explain(caught.mock.calls[0][0])).toBe("The server took too long to answer.");
+    expect(leasing).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(570_000);
+    expect(leasing).toHaveBeenCalled();
+  });
+
+  it("do not leak programming errors to the user", () => {
+    expect(explain(new TypeError("x is undefined"))).toBe("Something went wrong.");
   });
 });

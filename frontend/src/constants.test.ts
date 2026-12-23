@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { NUM_KPTS, KPT_NAMES, SKELETON, FLIP_IDX, GT_COLOR, PRED_COLOR, VIS_COLORS } from "./constants";
+import {
+  NUM_KPTS, KPT_NAMES, KPT_FULL_NAMES, KPT_SIDE, SKELETON, FLIP_IDX, GT_COLOR, PRED_COLOR, SIDE_COLORS,
+} from "./constants";
 
 describe("constants", () => {
   it("has 15 named keypoints in order", () => {
@@ -14,9 +16,14 @@ describe("constants", () => {
   it("has flip_idx", () => {
     expect(FLIP_IDX).toEqual([0,1,2,4,3,6,5,8,7,10,9,12,11,14,13]);
   });
-  it("has colors", () => {
-    expect(GT_COLOR).toBe("rgb(0,200,200)");
-    expect(PRED_COLOR).toBe("rgb(255,0,255)");
-    expect(VIS_COLORS[2]).toBe("rgb(0,255,0)");
+  it("names the side each keypoint is on, consistently with the flip", () => {
+    KPT_FULL_NAMES.forEach((name, k) => {
+      const side = name.startsWith("Left") ? "left" : name.startsWith("Right") ? "right" : "mid";
+      expect(KPT_SIDE[k]).toBe(side);
+      expect(KPT_FULL_NAMES[FLIP_IDX[k]]).toBe(name.replace(/Left|Right/, (s) => s === "Left" ? "Right" : "Left"));
+    });
+  });
+  it("gives every side and source its own colour", () => {
+    expect(new Set([GT_COLOR, PRED_COLOR, ...Object.values(SIDE_COLORS)]).size).toBe(5);
   });
 });

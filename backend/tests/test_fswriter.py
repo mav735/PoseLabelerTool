@@ -2,6 +2,7 @@ import pytest
 from pathlib import Path
 from PIL import Image as PILImage
 from app import fswriter
+from app.atomic import atomic_write
 
 
 def _ds(root: Path):
@@ -164,3 +165,91 @@ def test_purge_rejects_a_shard_without_a_stem(tmp_path):
     with pytest.raises(ValueError):
         fswriter.purge_trash(tmp_path, shard="003")
     assert sorted(fswriter.list_trash(tmp_path)) == ["100", "200"]   # nothing purged
+
+
+def _fail(*_args, **_kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_a_failed_write_leaves_the_old_file(tmp_path, monkeypatch):
+    # write_text truncates first. On a full disk that left an empty label, and
+    # an empty label trains as "nobody here".
+    _ds(tmp_path)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr("os.fsync", _fail)
+    for write in (lambda: fswriter.write_label(tmp_path, "", "100", "new"),
+                  lambda: fswriter.append_keep(tmp_path, "100"),
+                  lambda: fswriter.prune_from_lists(tmp_path, "100"),
+                  lambda: fswriter.write_bad_labels(tmp_path, ["200 0.9 r"])):
+        with pytest.raises(OSError):
+            write()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+
+
+def test_atomic_write_keeps_the_mode(tmp_path):
+    p = tmp_path / "x.txt"
+    p.write_text("old")
+    p.chmod(0o664)
+    atomic_write(p, "new")
+    assert p.read_text() == "new" and p.stat().st_mode & 0o777 == 0o664
+    assert list(tmp_path.iterdir()) == [p]
+
+
+def test_append_keep_to_a_file_without_a_final_newline(tmp_path):
+    (tmp_path / "reviewed_keep.txt").write_text("100")
+    fswriter.append_keep(tmp_path, "200")
+    assert (tmp_path / "reviewed_keep.txt").read_text() == "100\n200\n"
+    fswriter.remove_keep(tmp_path, "100")
+    assert (tmp_path / "reviewed_keep.txt").read_text() == "200\n"
+
+
+def test_stems_with_spaces_in_the_lists(tmp_path):
+    (tmp_path / "reviewed_keep.txt").write_text("my\n")
+    (tmp_path / "bad_labels.txt").write_text("my 0.5000 r\nmy frame 1 0.8123 missed 1 GT\n")
+    fswriter.append_keep(tmp_path, "my frame 1")
+    fswriter.append_keep(tmp_path, "my frame 1")
+    assert (tmp_path / "reviewed_keep.txt").read_text() == "my\nmy frame 1\n"
+    fswriter.remove_keep(tmp_path, "my")
+    assert (tmp_path / "reviewed_keep.txt").read_text() == "my frame 1\n"
+    fswriter.prune_from_lists(tmp_path, "my")
+    assert (tmp_path / "bad_labels.txt").read_text() == "my frame 1 0.8123 missed 1 GT\n"
+
+
+def test_trash_brings_the_list_lines_back_where_they_were(tmp_path):
+    _ds(tmp_path)
+    fswriter.move_to_trash(tmp_path, "", "100")
+    fswriter.prune_from_lists(tmp_path, "100")
+    assert fswriter.restore_from_trash(tmp_path, "", "100") is True
+    assert (tmp_path / "model_labeled.txt").read_text() == "100 0.9 r\n200 0.8 r\n"
+    assert (tmp_path / "bad_labels.txt").read_text() == "100 0.7 r\n"
+    assert list((tmp_path / ".trash").iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["images/100.jpg", "images/100.png", "labels/100.txt"])
+def test_restore_refuses_to_overwrite(tmp_path, name):
+    _ds(tmp_path)
+    fswriter.move_to_trash(tmp_path, "", "100")
+    (tmp_path / name).write_text("newer")
+    with pytest.raises(FileExistsError):
+        fswriter.restore_from_trash(tmp_path, "", "100")
+    assert (tmp_path / name).read_text() == "newer"
+    assert fswriter.list_trash(tmp_path) == ["100"]
+
+
+def test_trashing_a_second_image_of_the_same_name_forgets_the_first(tmp_path):
+    _ds(tmp_path)
+    fswriter.move_to_trash(tmp_path, "", "100")
+    PILImage.new("RGB", (8, 8)).save(tmp_path / "images" / "100.png")       # no label
+    (tmp_path / "bad_labels.txt").unlink()
+    (tmp_path / "model_labeled.txt").unlink()
+    fswriter.move_to_trash(tmp_path, "", "100")
+    assert [p.name for p in (tmp_path / ".trash").iterdir()] == ["100.png"]
+
+
+def test_find_in_trash(tmp_path):
+    (tmp_path / ".trash" / "003").mkdir(parents=True)
+    (tmp_path / ".trash" / "003" / "100.png").write_bytes(b"x")
+    assert fswriter.find_in_trash(tmp_path, "100") == "003"
+    assert fswriter.find_in_trash(tmp_path, "100", "001") == "003"
+    assert fswriter.find_in_trash(tmp_path, "200") is None
+    assert fswriter.list_trash(tmp_path) == ["100"]

@@ -1,13 +1,16 @@
 """The body of a download job: fetch a repo into its dataset directory."""
+import os
 import threading
 import time
 from collections import deque
-from pathlib import Path
 
-from app.catalog import load_catalog
-from app.datasets_mgr import safe_dataset_path
-from app.hf.client import HFDiskFull
-from app.sync_state import SYNC_FILE, write_sync
+from app.catalog import load_catalog, repo_entry
+from app.datasets_mgr import has_content, safe_dataset_path
+from app.hf.changes import pending_count
+from app.hf.client import HFDiskFull, HFError, HFNotFound
+from app.hf.sync import SyncRefused
+from app.jobs import stop_if_canceled
+from app.sync_state import known_revision, write_sync
 
 # How much history the rolling rate keeps. A cumulative average on a link
 # that swings between 0.4 and 1 MB/s gives an ETA that is confidently wrong
@@ -104,46 +107,42 @@ class ProgressSink:
                           "files_total": self._files_total}
         self._last_write = t
         self._session.commit()
+        stop_if_canceled(self._session, self._job)
 
 
-def _payload_bytes(ds_dir) -> int:
-    """Bytes of repo content already on disk.
-
-    Comparable with `repo_size`: excludes HF's `.cache/` (incomplete blobs and
-    metadata, not payload) and our own sync marker.
-    """
-    root = Path(ds_dir)
-    total = 0
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root)
-        if rel.parts and rel.parts[0] == ".cache":
-            continue
-        if rel.name == SYNC_FILE:
-            continue
-        total += p.stat().st_size
-    return total
+def overwrites_work(session, ds_dir) -> str | None:
+    """Why a download would destroy local work; None when it would not."""
+    if not has_content(ds_dir):
+        return None
+    if known_revision(ds_dir) is None:
+        return ("This folder already holds files, and nothing says that they came from the "
+                "repository. Link it instead: that fetches what is missing and keeps the rest.")
+    pending = pending_count(session, ds_dir.name)
+    if pending:
+        return (f"{pending} files changed here were never sent to the repository, and a download "
+                "would overwrite them. Resolve the dataset instead.")
+    return None
 
 
 def run_download(session, cfg, job, client) -> None:
     """Fetch `job.dataset`'s repo into its directory under datasets_root."""
-    cat = load_catalog(cfg.catalog_path)
-    entry = next((d for d in cat.datasets if d.name == job.dataset), None)
-    if entry is None:
-        raise ValueError(f"dataset not in catalog: {job.dataset!r}")
-    if not entry.repo:
-        raise ValueError(f"dataset is local-only, nothing to download: {job.dataset!r}")
-
+    entry = repo_entry(load_catalog(cfg.catalog_path), job.dataset)
     ds_dir = safe_dataset_path(cfg.datasets_root, job.dataset)
+    why = overwrites_work(session, ds_dir)
+    if why:
+        raise SyncRefused(why)
 
     # Resolve the repo BEFORE creating anything. A repo that cannot be reached
     # must leave no directory behind, or `discover()` reports a dataset that was
     # never downloaded as local and the row reads "missing images/".
+    #
+    # Everything after this line is about that one commit. Somebody may push
+    # while we download, and the marker must name what is on this disk.
     sha = client.repo_sha(entry.repo, entry.revision)
-    total = client.repo_size(entry.repo, entry.revision)
+    files = client.list_files(entry.repo, sha)
 
     ds_dir.mkdir(parents=True, exist_ok=True)
+    _drop_outdated(client, entry.repo, ds_dir, files)
     # Mark incomplete BEFORE fetching, so an interrupted download leaves a
     # dataset that readiness refuses rather than one that looks usable.
     write_sync(ds_dir, revision=sha, completed=False)
@@ -151,11 +150,10 @@ def run_download(session, cfg, job, client) -> None:
     # Files already complete are skipped by snapshot_download and never reported
     # through on_bytes, so without this a resumed download shows a bar that
     # starts from zero and finishes well short of 100%.
-    already = min(_payload_bytes(ds_dir), total)
-    sink = ProgressSink(session, job, total, initial=already)
+    already = sum(f.size for path, f in files.items() if _size(ds_dir / path) == f.size)
+    sink = ProgressSink(session, job, sum(f.size for f in files.values()), initial=already)
     try:
-        client.snapshot(entry.repo, entry.revision, ds_dir,
-                        on_bytes=sink.add, on_files=sink.add_files)
+        missing = _fetch_all(client, entry.repo, sha, files, ds_dir, sink)
     except HFDiskFull:
         # The client knows the errno; only we know how far we got.
         #
@@ -170,7 +168,55 @@ def run_download(session, cfg, job, client) -> None:
                          f"of {human_bytes(job.total)}") from None
     finally:
         sink.flush()
+    if missing:
+        raise HFError(f"{len(missing)} of {len(files)} files did not arrive, for example "
+                      f"{missing[0]}. Start the download again to fetch them.")
 
+    flush_disks()
     write_sync(ds_dir, revision=sha, completed=True)
-    job.result = {"revision": sha, "bytes": job.processed}
+    job.result = {"revision": sha, "bytes": job.processed, "files": len(files)}
     session.commit()
+
+
+def files_at(client, repo: str, revision: str) -> dict | None:
+    """The listing of a commit, or None if the hub no longer has it."""
+    try:
+        return client.list_files(repo, revision)
+    except HFNotFound:
+        return None
+
+
+def _drop_outdated(client, repo, ds_dir, files) -> None:
+    """Remove what an interrupted download fetched and the repo has deleted since."""
+    revision = known_revision(ds_dir)
+    before = files_at(client, repo, revision) if revision else None
+    for path, old in (before or {}).items():
+        if path not in files and old.matches(ds_dir / path):
+            (ds_dir / path).unlink()
+
+
+def _fetch_all(client, repo, sha, files, ds_dir, sink) -> list[str]:
+    """Fetch the repo and compare every file with its listing; returns those that
+    are still missing or different."""
+    for _attempt in range(2):
+        client.snapshot(repo, sha, ds_dir, on_bytes=sink.add, on_files=sink.add_files)
+        wrong = [path for path, f in files.items() if not f.matches(ds_dir / path)]
+        if not wrong:
+            break
+        # When the library cannot ask about a file it keeps the copy it finds,
+        # however old. Only without one does it have to fetch or fail.
+        for path in wrong:
+            (ds_dir / path).unlink(missing_ok=True)
+    return wrong
+
+
+def _size(path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def flush_disks() -> None:
+    """Have the fetched files on disk before the marker says that they are."""
+    getattr(os, "sync", lambda: None)()

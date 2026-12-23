@@ -1,9 +1,12 @@
 import os
 import time
 
+import pytest
+
 import app.hf.changes as changes
-from app.hf.changes import is_repo_content, coalesce, pending_count, record
+from app.hf.changes import is_repo_content, coalesce, partner, pending_count, record
 from app.models import PendingChange
+from app.sync_state import write_sync
 
 
 def test_only_images_and_labels_are_repo_content():
@@ -101,3 +104,37 @@ def test_record_reparses_after_the_catalog_file_changes(db_session, tmp_path, mo
     record(lambda: db_session, cat, tmp_path / "ds", "labels/2.txt", "add")
 
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("broken", [
+    "datasets:\n- name: ds\n  repo: a/b\n\t- name: x\n",      # a typo
+    "",                                                        # caught half saved
+    "datasets: []\n",
+])
+def test_a_broken_catalog_never_drops_an_edit(db_session, tmp_path, broken):
+    """The submit answers 200, so the edit must reach the next sync."""
+    cat = tmp_path / "datasets.yaml"
+    cat.write_text(broken)
+    write_sync(tmp_path / "ds", revision="abc", completed=True)
+    record(lambda: db_session, cat, tmp_path / "ds", "labels/1.txt", "add")
+    assert pending_count(db_session, "ds") == 1
+
+
+def test_an_unreadable_catalog_records_even_without_a_marker(db_session, tmp_path):
+    cat = tmp_path / "datasets.yaml"
+    cat.write_text("datasets: [oops\n")
+    record(lambda: db_session, cat, tmp_path / "ds", "labels/1.txt", "add")
+    assert pending_count(db_session, "ds") == 1
+
+
+def test_pending_count_counts_files(db_session):
+    for path in ("labels/1.txt", "labels/1.txt", "labels/2.txt"):
+        db_session.add(PendingChange(dataset="ds", path=path, op="add"))
+    db_session.add(PendingChange(dataset="other", path="labels/3.txt", op="add"))
+    db_session.commit()
+    assert pending_count(db_session, "ds") == 2
+
+
+def test_an_image_and_its_label_are_partners():
+    assert partner("images/003/1_2.jpg") == "labels/003/1_2.txt"
+    assert partner("labels/1.v2.txt") == "images/1.v2.jpg"

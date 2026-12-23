@@ -1,4 +1,6 @@
+import asyncio
 import os
+import threading
 import httpx
 import pytest
 from PIL import Image as PILImage
@@ -89,7 +91,7 @@ async def test_pred_cache_is_per_dataset(client):
 async def test_pred_rejects_bad_stem_and_traversal(client):
     c, _, _ = client
     async with c:
-        assert (await c.get(f"/api/pred/abc?dataset={DATASET}&model=best.pt")).status_code == 400
+        assert (await c.get(f"/api/pred/.abc?dataset={DATASET}&model=best.pt")).status_code == 400
         assert (await c.get(f"/api/pred/100?dataset={DATASET}&model=..%2f..%2fsecret.pt")).status_code == 400
         assert (await c.get("/api/pred/100?dataset=..%2fetc&model=best.pt")).status_code == 400
 
@@ -119,3 +121,56 @@ async def test_jobs_record_their_dataset(client):
         bad = await c.post("/api/jobs", json={"dataset": "../etc", "type": "dedup",
                                               "params": {}})
         assert bad.status_code == 400
+
+
+async def _pred(c, model="best.pt"):
+    return await c.get("/api/pred/100", params={"dataset": DATASET, "model": model})
+
+
+@pytest.mark.anyio
+async def test_a_replaced_model_file_is_not_served_from_the_cache(client):
+    c, calls, datasets_root = client
+    async with c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        await _pred(c)
+        (datasets_root.parent / "models" / "best.pt").write_bytes(b"retrained")
+        assert (await _pred(c)).status_code == 200
+        assert calls["n"] == 2
+
+
+@pytest.mark.anyio
+async def test_simultaneous_requests_for_one_image_both_get_an_answer(client, monkeypatch):
+    c, _, _ = client
+    both_inside = threading.Barrier(2, timeout=10)
+
+    def slow(model, source, conf=0.15, iou_thr=0.45):
+        both_inside.wait()
+        return []
+    monkeypatch.setattr(inference, "run_pred", slow)
+    async with c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        answers = await asyncio.gather(_pred(c), _pred(c))
+    assert [r.status_code for r in answers] == [200, 200]
+
+
+@pytest.mark.anyio
+async def test_a_model_that_cannot_be_used_is_explained(client, monkeypatch):
+    c, _, _ = client
+
+    def refuse(path):
+        raise inference.ModelError("best.pt cannot be loaded as a YOLO model")
+
+    def fail(model, source, conf=0.15, iou_thr=0.45):
+        raise RuntimeError("CUDA out of memory")
+    async with c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        r = await _pred(c, "gone.pt")
+        assert r.status_code == 404 and "gone.pt" in r.json()["detail"]
+        assert (await _pred(c, "sub")).status_code == 404          # a folder
+        monkeypatch.setattr(inference, "run_pred", fail)
+        r = await _pred(c)
+        assert (r.status_code, r.json()["detail"]) == (500, "the model failed on this image")
+        monkeypatch.setattr(inference, "load_model", refuse)
+        r = await _pred(c)
+        assert (r.status_code, r.json()["detail"]) == (
+            422, "best.pt cannot be loaded as a YOLO model")

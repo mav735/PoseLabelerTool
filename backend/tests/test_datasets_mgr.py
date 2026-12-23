@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 from app.catalog import Catalog, DatasetEntry
-from app.datasets_mgr import (safe_dataset_path, is_ready, dir_size,
+from app import datasets_mgr
+from app.datasets_mgr import (safe_dataset_path, is_ready, is_unlinked, dir_size,
                                discover, list_status)
 from app.sync_state import write_sync
 
@@ -37,7 +38,7 @@ needs_case_sensitive_fs = pytest.mark.skipif(
            "case-insensitive one the two spellings collide into one directory")
 
 
-@pytest.mark.parametrize("bad", ["", "..", "../etc", "a/b", "a\\b", ".hidden", "/abs"])
+@pytest.mark.parametrize("bad", ["", "..", "../etc", "a/b", "a\\b", ".hidden", "/abs", "a" * 65])
 def test_safe_dataset_path_rejects(tmp_path, bad):
     with pytest.raises(ValueError):
         safe_dataset_path(tmp_path, bad)
@@ -212,3 +213,38 @@ def test_sync_complete_is_true_for_a_dataset_not_on_disk(tmp_path):
     row = [r for r in list_status(tmp_path, cat) if r["name"] == "remote"][0]
     assert row["local"] is False
     assert row["sync_complete"] is True
+
+
+def test_the_size_is_not_measured_on_every_request(tmp_path, monkeypatch):
+    d = tmp_path / "big"
+    (d / "images").mkdir(parents=True)
+    (d / "images" / "1.jpg").write_bytes(b"x" * 10)
+    write_sync(d, revision="abc", completed=True)
+    marker = (d / ".plt-sync.json").stat().st_size
+    measured = []
+    monkeypatch.setattr(datasets_mgr, "dir_size",
+                        lambda p: (measured.append(p), dir_size(p))[1])
+
+    def size():
+        return list_status(tmp_path, Catalog())[0]["size_bytes"]
+    assert [size(), size(), size()] == [10 + marker] * 3
+    assert len(measured) == 1
+    # A download, sync or resolve writes the marker, and the size is taken anew.
+    (d / "images" / "2.jpg").write_bytes(b"x" * 5)
+    write_sync(d, revision="def", completed=True)
+    assert size() == 15 + marker
+
+
+def test_what_counts_as_unlinked(tmp_path):
+    d = tmp_path / "ds"
+    d.mkdir()
+    assert is_unlinked(d, 0) is False           # empty: just download it
+    (d / "labels").mkdir()
+    assert is_unlinked(d, 0) is False
+    (d / "labels" / "1.txt").write_text("x")
+    assert is_unlinked(d, 0) is True
+    write_sync(d, revision="abc", completed=False)
+    assert is_unlinked(d, 0) is False           # interrupted: download it again
+    assert is_unlinked(d, 3) is True            # but not over unsynced work
+    write_sync(d, revision="abc", completed=True)
+    assert is_unlinked(d, 3) is False

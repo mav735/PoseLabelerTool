@@ -1,11 +1,13 @@
+import datetime
 import os
 import httpx
 import pytest
 import app.deps as deps
 from app.config import Config
 from app.db import make_engine
-from app.models import Base, create_all
+from app.models import Base, Job, create_all
 from app.main import create_app
+from app.sync_state import mark_diverged, write_sync
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL",
                          "postgresql+psycopg://plt:plt@localhost:6666/plt_test")
@@ -46,12 +48,100 @@ def catalog_path(tmp_path):
     return tmp_path / "datasets.yaml"
 
 
-@pytest.mark.anyio
-async def test_sync_queues_a_job(client, catalog_path):
+@pytest.fixture()
+def synced(catalog_path, datasets_root):
+    """A dataset with a repo, downloaded and complete."""
     catalog_path.write_text("datasets:\n  - name: ds\n    repo: a/b\nmodels: []\n")
+    ds = datasets_root / "ds"
+    (ds / "images").mkdir(parents=True)
+    (ds / "images" / "1.jpg").write_bytes(b"x")
+    write_sync(ds, revision="abc", completed=True)
+    return ds
+
+
+async def _row(client):
+    listed = [r for r in (await client.get("/api/datasets")).json() if r["name"] == "ds"][0]
+    single = (await client.get("/api/datasets/ds")).json()
+    assert single == listed
+    return listed
+
+
+def _finish(job_type, status, message=""):
+    with deps._session_factory() as s:
+        s.add(Job(dataset="ds", type=job_type, params={}, status=status, message=message))
+        s.commit()
+
+
+@pytest.mark.anyio
+async def test_sync_queues_a_job(client, synced):
     r = await client.post("/api/datasets/ds/sync")
     assert r.status_code == 200
     assert isinstance(r.json()["job_id"], int)
+
+
+@pytest.mark.anyio
+async def test_sync_says_why_it_cannot_work(client, synced):
+    mark_diverged(synced)
+    r = await client.post("/api/datasets/ds/sync")
+    assert r.status_code == 409
+    assert "Resolve the dataset" in r.json()["detail"]
+
+
+@pytest.mark.anyio
+async def test_resolve_queues_a_job_for_a_diverged_dataset(client, synced):
+    assert (await client.post("/api/datasets/ds/resolve")).status_code == 409   # in step
+    mark_diverged(synced)
+    assert (await client.post("/api/datasets/ds/resolve")).status_code == 200
+    r = await client.post("/api/datasets/ds/resolve")
+    assert r.status_code == 409
+    assert r.json()["detail"] == "A resolve of this dataset is already queued."
+
+
+@pytest.mark.anyio
+async def test_a_folder_without_a_marker_is_unlinked_and_can_be_resolved(client, synced):
+    assert (await _row(client))["unlinked"] is False
+    (synced / ".plt-sync.json").unlink()
+    row = await _row(client)
+    assert row["unlinked"] is True
+    assert row["ready"] is True             # labeling goes on meanwhile
+    assert (await client.post("/api/datasets/ds/sync")).status_code == 409
+    assert (await client.post("/api/datasets/ds/resolve")).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_a_local_only_folder_is_not_unlinked(client, synced, catalog_path):
+    (synced / ".plt-sync.json").unlink()
+    catalog_path.write_text("datasets:\n  - name: ds\nmodels: []\n")
+    assert (await _row(client))["unlinked"] is False
+    assert (await client.post("/api/datasets/ds/resolve")).status_code == 400
+
+
+@pytest.mark.anyio
+async def test_the_row_tells_how_the_last_sync_went(client, synced):
+    assert (await _row(client))["last_sync"] is None
+    _finish("sync", "error", "HuggingFace refused access")
+    _finish("download", "done")
+    last = (await _row(client))["last_sync"]
+    assert (last["status"], last["message"]) == ("error", "HuggingFace refused access")
+    assert datetime.datetime.fromisoformat(last["at"]).tzinfo is not None
+    _finish("resolve", "done")
+    assert (await _row(client))["last_sync"]["status"] == "done"
+
+
+@pytest.mark.anyio
+async def test_the_row_tells_whether_syncing_is_on(client, synced):
+    assert (await _row(client))["sync_enabled"] is True
+    deps.get_config().sync_enabled = False
+    assert (await _row(client))["sync_enabled"] is False
+    assert (await client.post("/api/datasets/ds/sync")).status_code == 400
+
+
+@pytest.mark.anyio
+async def test_a_broken_catalog_is_named_instead_of_an_unknown_dataset(client, synced, catalog_path):
+    catalog_path.write_text("datasets: [oops\n")
+    r = await client.post("/api/datasets/ds/sync")
+    assert r.status_code == 409
+    assert "catalog cannot be read" in r.json()["detail"]
 
 
 @pytest.mark.anyio
@@ -61,8 +151,7 @@ async def test_sync_rejects_a_local_only_dataset(client, catalog_path):
 
 
 @pytest.mark.anyio
-async def test_a_second_sync_is_rejected(client, catalog_path):
-    catalog_path.write_text("datasets:\n  - name: ds\n    repo: a/b\nmodels: []\n")
+async def test_a_second_sync_is_rejected(client, synced):
     assert (await client.post("/api/datasets/ds/sync")).status_code == 200
     assert (await client.post("/api/datasets/ds/sync")).status_code == 409
 

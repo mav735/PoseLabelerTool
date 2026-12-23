@@ -1,7 +1,8 @@
 import pytest
 from app.dataset_paths import (safe_shard, image_path, label_path,
                                 trash_image_path, trash_label_path,
-                                iter_image_files, repo_rel_image, repo_rel_label)
+                                iter_image_files, repo_rel_image, repo_rel_label,
+                                find_images, is_safe_stem)
 
 
 def test_flat_paths_when_shard_is_empty(tmp_path):
@@ -99,3 +100,41 @@ def test_repo_paths_reject_a_bad_shard():
 def test_repo_paths_always_use_forward_slashes():
     """These are repo keys, not filesystem paths — never os.sep."""
     assert "\\" not in repo_rel_image("003", "100")
+
+
+@pytest.mark.parametrize("ok", ["100", "1_00000297", "frame_0001", "a.b-c d", "my frame 1",
+                                "frame_12_jpg.rf.0a1b2c", "кадр 7", "-x", "a" * 128])
+def test_safe_stems(ok):
+    assert is_safe_stem(ok)
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../evil", "a/b", "a\\b", ".hidden", " a", "a ",
+                                 "100;rm", "a\nb", "a\0b", "a" + chr(0xDC80), "a" * 129, None, 100])
+def test_unsafe_stems(bad):
+    assert not is_safe_stem(bad)
+
+
+@pytest.mark.parametrize("name", ["100.jpg", "100.jpeg", "100.png", "100.JPG", "100.PnG"])
+def test_an_image_is_found_by_its_stem_whatever_the_extension(tmp_path, name):
+    (tmp_path / "images" / "003").mkdir(parents=True)
+    (tmp_path / "images" / "003" / name).write_bytes(b"x")
+    assert list(iter_image_files(tmp_path)) == [("003", "100")]
+    assert image_path(tmp_path, "003", "100").name == name
+
+
+def test_repo_path_keeps_the_extension():
+    assert repo_rel_image("003", "100", ".png") == "images/003/100.png"
+
+
+def test_find_images_reports_what_it_leaves_out(tmp_path):
+    for name in ("000/100.jpg", "000/a(1).jpg", "000/note.md", "003/100.png", "003/200.jpg",
+                 "validation/300.jpg", "validation/301.jpg", "validation/x.txt"):
+        p = tmp_path / "images" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    found, left_out = find_images(tmp_path)
+    assert found == [("000", "100"), ("003", "200")]
+    assert [(path, n) for path, n, _why in left_out] == [
+        ("images/validation/", 2), ("images/000/a(1).jpg", 1), ("images/000/note.md", 1),
+        ("images/003/100.png", 1)]
+    assert left_out[3][2] == "same name as images/000/100.jpg"

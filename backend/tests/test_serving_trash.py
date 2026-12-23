@@ -3,6 +3,7 @@ import httpx
 import pytest
 from PIL import Image as PILImage
 import app.deps as deps
+from app import fswriter
 from app.config import Config
 from app.db import make_engine
 from app.models import Base, create_all
@@ -79,7 +80,6 @@ async def test_trash_restore_purge_cycle(client):
     c, ds = client
     async with c:
         await c.post("/api/scan", params={"dataset": DATASET})
-        from app import fswriter
         fswriter.move_to_trash(ds, "", "100")
         assert (await c.get(f"/api/trash?dataset={DATASET}")).json()["stems"] == ["100"]
         assert (await c.post("/api/trash/restore",
@@ -99,8 +99,55 @@ async def test_trash_is_dataset_scoped(client):
     (other / "labels").mkdir()
     PILImage.new("RGB", (64, 48)).save(other / "images" / "200.jpg")
     async with c:
-        from app import fswriter
         fswriter.move_to_trash(other, "", "200")
         assert (await c.get(f"/api/trash?dataset={DATASET}")).json()["stems"] == []
         assert (await c.get("/api/trash?dataset=other-ds")).json()["stems"] == ["200"]
         assert (await c.get("/api/trash?dataset=..%2fetc")).status_code == 400
+
+
+@pytest.mark.anyio
+async def test_a_restored_image_is_back_in_the_queue(client):
+    c, ds = client
+    async with c:
+        uid = (await c.post("/api/login", json={"username": "anna"})).json()["user_id"]
+        who = {"dataset": DATASET, "task": "all", "user_id": uid}
+        await c.post("/api/lease", json=who)
+        await c.post("/api/submit", json={**who, "stem": "100", "action": "drop"})
+        assert (await c.get("/api/image/100", params={"dataset": DATASET})).status_code == 404
+        r = await c.get("/api/trash/image/100", params={"dataset": DATASET})
+        assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+        assert (await c.post("/api/trash/restore",
+                             json={"dataset": DATASET, "stem": "100"})).json() == {"ok": True}
+        assert (await c.get("/api/trash/image/100", params={"dataset": DATASET})).status_code == 404
+        assert (await c.get("/api/image/100", params={"dataset": DATASET})).status_code == 200
+        assert (await c.post("/api/lease", json=who)).json()["stem"] == "100"
+
+
+@pytest.mark.anyio
+async def test_the_trash_works_without_image_rows(client):
+    c, ds = client
+    (ds / ".trash" / "003").mkdir(parents=True)
+    PILImage.new("RGB", (64, 48)).save(ds / ".trash" / "003" / "900.png")
+    async with c:
+        r = await c.get("/api/trash/image/900", params={"dataset": DATASET})
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+        assert (await c.post("/api/trash/restore",
+                             json={"dataset": DATASET, "stem": "900"})).json() == {"ok": True}
+        assert (await c.get("/api/image/900", params={"dataset": DATASET})).status_code == 200
+        for bad, status in (("..%2f100", 404), ("a;b", 400), ("901", 404)):
+            assert (await c.get(f"/api/trash/image/{bad}",
+                                params={"dataset": DATASET})).status_code == status
+        r = await c.post("/api/trash/restore", json={"dataset": DATASET, "stem": "../x"})
+        assert r.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_restore_over_a_newer_file_is_409(client):
+    c, ds = client
+    async with c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        fswriter.move_to_trash(ds, "", "100")
+        PILImage.new("RGB", (8, 8)).save(ds / "images" / "100.jpg")
+        r = await c.post("/api/trash/restore", json={"dataset": DATASET, "stem": "100"})
+        assert r.status_code == 409 and "already in the dataset" in r.json()["detail"]
+    assert PILImage.open(ds / "images" / "100.jpg").size == (8, 8)

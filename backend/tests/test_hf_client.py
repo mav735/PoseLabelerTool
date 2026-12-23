@@ -3,7 +3,9 @@ import sys
 import threading
 
 import pytest
-from app.hf.client import _progress_class, token_from_env, HFError, HFAuthError, HFNotFound
+import app.hf.client as hf_client
+from app.hf.client import (_progress_class, _translate, token_from_env, HFAuthError,
+                           HFClient, HFConflict, HFError, HFNotFound, RemoteFile)
 from app.hf.fake import FakeHFClient
 
 
@@ -17,10 +19,16 @@ def test_token_from_env_is_none_when_unset(monkeypatch):
     assert token_from_env() is None
 
 
-def test_fake_reports_size_and_sha():
-    c = FakeHFClient(size=1234, sha="deadbeef")
-    assert c.repo_size("a/b") == 1234
-    assert c.repo_sha("a/b") == "deadbeef"
+def test_token_from_env_is_stripped(monkeypatch):
+    """Quoted in .env it keeps a stray space, which makes the header illegal."""
+    monkeypatch.setenv("PLT_HF_TOKEN", " hf_example \n")
+    assert token_from_env() == "hf_example"
+    monkeypatch.setenv("PLT_HF_TOKEN", "  ")
+    assert token_from_env() is None
+
+
+def test_fake_reports_its_sha():
+    assert FakeHFClient(sha="deadbeef").repo_sha("a/b") == "deadbeef"
 
 
 def test_fake_snapshot_writes_files_and_reports_bytes(tmp_path):
@@ -42,14 +50,13 @@ def test_fake_snapshot_reports_file_counts(tmp_path):
 
 def test_fake_file_size_is_the_one_file_not_the_repo():
     c = FakeHFClient(files={"small.pt": b"xx", "huge.pt": b"x" * 100})
-    assert c.repo_size("a/m") == 102
     assert c.file_size("a/m", "small.pt") == 2
 
 
 def test_fake_can_raise_auth():
     c = FakeHFClient(raises=HFAuthError("not authorised for a/b"))
     with pytest.raises(HFAuthError):
-        c.repo_size("a/b")
+        c.repo_sha("a/b")
 
 
 def test_fake_can_fail_partway_through(tmp_path):
@@ -157,7 +164,8 @@ def test_progress_class_stays_correct_under_concurrent_updates():
 
 
 def test_fake_commit_records_what_it_was_handed(tmp_path):
-    c = FakeHFClient()
+    (tmp_path / "1.txt").write_text("x")
+    c = FakeHFClient(files={"images/2.jpg": b"x"}, sha="oldsha")
     sha = c.commit("a/b", "main", [("labels/1.txt", str(tmp_path / "1.txt"))],
                    ["images/2.jpg"], "msg", parent_commit="oldsha")
     assert c.commits[0]["adds"] == [("labels/1.txt", str(tmp_path / "1.txt"))]
@@ -224,3 +232,78 @@ def test_progress_bars_do_not_render_to_the_console(capfd):
     out, err = capfd.readouterr()
     assert out == "" and err == ""
     assert bar.unit == "B"        # proves disable=True was not used
+
+
+def test_fake_refuses_what_the_hub_refuses():
+    c = FakeHFClient(sha="s0")
+    c.push({"a.txt": b"x"})
+    with pytest.raises(HFConflict):
+        c.commit("a/b", "main", [], ["a.txt"], "msg", parent_commit="s0")
+    with pytest.raises(HFNotFound):
+        c.commit("a/b", "main", [], ["gone.txt"], "msg", parent_commit=c.repo_sha("a/b"))
+
+
+def test_a_remote_file_matches_equal_content_only(tmp_path):
+    p = tmp_path / "f"
+    p.write_bytes(b"hello\n")
+    # What `git hash-object` and `sha256sum` print for this content.
+    git = "ce013625030ba8dba906f756967f9e9ca394464a"
+    sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    assert RemoteFile(6, git).matches(p)
+    assert RemoteFile(6, "of the pointer", sha256).matches(p)
+    p.write_bytes(b"jello\n")                      # same size: label edits keep it
+    assert not RemoteFile(6, git).matches(p)
+    assert not RemoteFile(6, "of the pointer", sha256).matches(p)
+    assert not RemoteFile(6, git).matches(tmp_path / "gone")
+
+
+def test_no_error_text_ever_holds_the_token():
+    token = "hf_FAKE SECRET"
+    exc = Exception(f"Illegal header value b'Bearer {token}'" + "x" * 300)
+    assert "SECRET" not in str(_translate(exc, token))
+    assert "hf_FAKE" not in str(_translate(Exception("Bearer hf_FAKE123"), None))
+
+
+def test_network_failures_read_as_sentences():
+    import httpx
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    assert "in time" in str(_translate(httpx.ReadTimeout("timed out")))
+    assert "cannot be reached" in str(_translate(httpx.ConnectError("[Errno 111]")))
+    # The library reports any failure to look a file up as "not in the cache".
+    e = LocalEntryNotFoundError("cannot find an appropriate cached snapshot folder")
+    e.__cause__ = httpx.ConnectTimeout("timed out")
+    assert "in time" in str(_translate(e))
+
+
+def test_every_request_has_a_time_limit(monkeypatch):
+    """The library asks for no limit at all, even when the client has one. A
+    server that accepts and then says nothing blocked all transfers for good."""
+    import socket
+    import time
+    from huggingface_hub.utils import get_session
+    monkeypatch.setattr(hf_client, "READ_TIMEOUT", 0.3)
+    hf_client._limit_library_waits()
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        started = time.monotonic()
+        with pytest.raises(Exception, match="timed out"):
+            get_session().get(f"http://127.0.0.1:{silent.getsockname()[1]}/", timeout=None)
+        assert time.monotonic() - started < 5
+
+
+def test_an_empty_commit_does_not_return_a_foreign_head(monkeypatch, tmp_path):
+    """The library skips a commit without changes and answers with the current
+    head. Recording that would claim a commit we never downloaded."""
+    import huggingface_hub
+    from types import SimpleNamespace
+
+    class Api:
+        def __init__(self, token=None): pass
+        def create_commit(self, operations, **kwargs):
+            return SimpleNamespace(oid="somebody-elses-head")
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    (tmp_path / "1.txt").write_text("x")
+    sha = HFClient("t").commit("a/b", "main", [("labels/1.txt", str(tmp_path / "1.txt"))], [],
+                               "msg", parent_commit="ours")
+    assert sha == "ours"

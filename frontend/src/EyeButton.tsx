@@ -7,7 +7,7 @@ export function EyeButton({ on, onToggle, title }: {
   return (
     <button type="button" className={"eye" + (on ? "" : " off")} aria-label={label} title={label}
             onClick={(e) => { e.stopPropagation(); onToggle(); }}>
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
            strokeLinecap="round" strokeLinejoin="round">
         <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z" />
         <circle cx="12" cy="12" r="3" />

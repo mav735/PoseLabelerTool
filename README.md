@@ -25,26 +25,24 @@ YOLO-pose labels — multi-user, on a LAN. Replaces the `review_bad.py` / `dedup
 The backend auto-scans a dataset into the database the first time it is leased from. To
 re-scan after adding images, POST `/api/scan`.
 
+The containers start again after a crash or a reboot; `docker compose down` stops them.
+Errors, including those of background jobs, are in `docker compose logs backend`.
+
 ## Config (`.env`)
 
 | key | meaning |
 |-----|---------|
 | `DATASETS_ROOT` | host path to the *parent* directory holding one folder per dataset (each with its own `images/`, `labels/`, the list files) — mounted read-write |
 | `MODELS_DIR` | host path to a directory of `.pt` model files, shared across all datasets — mounted read-write |
-| `APP_PORT` | the single published host port (frontend) |
-| `HF_TOKEN` | a HuggingFace token with read access to your dataset repos; optional, and datasets with a `repo:` show "no HF token configured" without it |
+| `APP_PORT` | the single published host port (frontend); `127.0.0.1:8080` keeps it off the network |
+| `HF_TOKEN` | a HuggingFace token; optional, but without it datasets with a `repo:` are neither downloaded nor synced. **Syncing needs a token with write access** to the dataset repos. With a read-only token downloads work and every sync fails |
+| `PLT_SYNC_ENABLED` | default `true`; `false` turns sending changes back to the repos off for every dataset |
+| `PLT_SYNC_DEBOUNCE_SECONDS` | default `60`; how old the oldest unsent change gets before an automatic sync |
+| `PLT_SYNC_MAX_PENDING` | default `50`; this many unsent files are synced without waiting that long |
+| `PLT_UID`, `PLT_GID` | default `0` (root); who owns the files the backend writes. Set both to your own (`id -u`, `id -g`), and `chown` what earlier runs left as root |
 
-## Config (`config.yaml`)
-
-These are backend settings, not `.env` vars — they live in `config.yaml` (see
-`backend/config.example.yaml`), overridable the same way as any other field there:
-`PLT_SYNC_ENABLED`, `PLT_SYNC_DEBOUNCE_SECONDS`, `PLT_SYNC_MAX_PENDING`.
-
-| key | meaning |
-|-----|---------|
-| `sync_enabled` | default `true`; commit pending edits and deletions back to a dataset's repo automatically; `false` turns write-back off entirely |
-| `sync_debounce_seconds` | default `60`; how long a batch of pending changes sits quiet before an automatic commit fires |
-| `sync_max_pending` | default `50`; how many pending files force an immediate commit rather than waiting out the debounce |
+Changes to `.env` take effect with the next `docker compose up -d`. Without compose, any
+field of `backend/config.example.yaml` can be set in `config.yaml` or as `PLT_<FIELD>`.
 
 Postgres runs internally on the compose network and is never published. Data persists
 in the `pgdata` volume.
@@ -67,6 +65,10 @@ in the setup screen even with no catalog entry. An entry in the catalog with no 
 is local-only — it is expected to already exist under `DATASETS_ROOT` and is not fetched
 from anywhere.
 
+A repo is given as `owner/name`, or by pasting the address of its page. Adding one keeps
+unknown keys of `datasets.yaml`, but not its comments. While the file cannot be read,
+labeling goes on and no change is lost; syncing waits until it is repaired.
+
 ## Downloading a dataset
 
 A catalogued dataset with a `repo:` that is not yet on disk shows a Download button on
@@ -76,9 +78,11 @@ same job in progress. The dataset becomes selectable once the download completes
 
 If a download is interrupted, the row still shows a Download button — the dataset reads
 "download incomplete" rather than "not downloaded" or the ready size — and clicking it
-again resumes from where the transfer stopped rather than restarting from scratch. A
-dataset that is already fully downloaded refuses a second download (409) instead of
-re-fetching in place.
+again resumes from where the transfer stopped rather than restarting from scratch.
+
+A download fetches one commit of the repo and counts as complete only when every file of
+that commit is on disk with the right content. It is refused for a dataset that is already
+complete, and wherever it would overwrite work that was never sent.
 
 ## Syncing back
 
@@ -93,12 +97,29 @@ Only `images/` and `labels/` are ever committed. The per-installation review
 bookkeeping — `reviewed_keep.txt`, `bad_labels.txt`, `model_labeled.txt` — stays local;
 the real repo holds none of it, and pushing it would publish one reviewer's workflow.
 
-If the remote branch has moved since the last sync, the dataset is marked diverged: the
-row says so ("diverged — remote moved, sync paused") and offers no Sync button, because
-a button that can't work is worse than an honest message. Divergence needs a human to
-sort out; labelling keeps working locally, and pending changes are kept, not lost, for
-whenever that's resolved. Set `sync_enabled: false` in `config.yaml` to turn off
-write-back for every dataset.
+A sync that fails says why on the setup screen and is repeated after a growing pause, up to
+an hour; **Sync now** does not wait. A dataset whose `revision:` is a commit instead of a
+branch is never synced.
+
+### Diverged and unlinked datasets
+
+Syncing stops, while labeling goes on and changes are kept, when the dataset and its repo
+cannot be matched:
+
+- **diverged**: somebody else pushed to the repo since the last sync;
+- **unlinked**: the folder was not downloaded by this tool, so nobody knows which version of
+  the repo it holds. This happens when a repo is added for an existing folder.
+
+The button on the dataset's row (`POST /api/datasets/{name}/resolve`) gets out of both:
+
+- Files nobody touched here get the repo's current version, and files deleted there are
+  deleted here. In an unlinked folder only missing files are fetched.
+- Work done here stays and goes out with the next sync, **replacing the repo's version**. For an
+  unlinked folder that is every file that differs from the repo or is missing there.
+- Files changed on both sides keep the version from here and are named in the result. What
+  the other side had is still in the repo's history.
+
+It can run while people are labeling, and be started again if it was interrupted.
 
 ## GPU vs CPU
 
@@ -113,16 +134,67 @@ write-back for every dataset.
 
 - **Review** bad / model / all — lease an image, keep / drop / clear / edit (canvas editor:
   drag keypoints, click-to-place add, right-click visibility, drag a predicted instance
-  into Truth). PRED overlay (`v` to toggle) needs a model selected.
+  into Truth). PRED overlay (`v` to toggle) needs a model selected. "Bad" starts with the
+  labels the oracle found worst.
+- **Undo** takes back your last action, puts labels, flags and list files back as they were,
+  and opens the image again. Repeating it goes further back. It is refused once somebody
+  else has changed or opened the image.
+- **Leases** — an image is open for one person at a time. After `lease_timeout` (180 s)
+  without a sign of life it returns to the queue; you can still save it as long as nobody
+  else has taken or reviewed it.
 - **Tools** — run the oracle (flags bad labels into the "Review bad" task) and dedup
-  (finds near-duplicate frames) as background jobs with progress.
+  (finds near-duplicate frames) as background jobs with progress. One of each per dataset
+  at a time. Any job can be canceled, waiting or running.
 - **Dedup** — review near-duplicate pairs side by side; delete (soft, to the dataset's
-  `.trash/`) or keep.
+  `.trash/`) or keep. A pair somebody opened and left returns to the queue after the same
+  `lease_timeout`, and pairs already decided are not offered again.
 
-## Keyboard (review + editor)
+## The box
 
-- Review: `k` keep · `d` drop · `c` clear · `e` edit · `v`/←/→ view (GT / PRED / Clear) · `h` names · wheel zoom · drag pan · `0` reset.
-- Editor: drag keypoint · drag inside box = move instance · right-click = cycle visibility · `n` click-to-place add (head→torso→legs→arms) · `s` skip bone · `x` delete · `ENTER` save · `ESC` cancel.
+The box says where the person is. It is stored and trained on as it is, and not derived from
+the points on every save.
+
+- Points marked visible or occluded count for the box, points marked absent (`v=0`) never do.
+- Moving a point moves only the sides of the box that were fitted to the points (to within
+  1% of its size). The other sides stay, unless the point would end up outside.
+- Marking a point absent does not change the box. Marking it present widens the box if needed.
+- Moving a person moves the box along, and stops at the edge of the image.
+- A new person's box is fitted to its points plus a 2% margin, at least 8 px per side.
+- Edges and corners of the selected person's box can be dragged; `b` fits it to the points again.
+
+## Keyboard
+
+Keys work in any keyboard layout, and a held key counts once. `?` shows this list in the app.
+
+| Review | |
+|---|---|
+| `k` / `c` / `d` | keep / clear (nobody to label) / drop (to the trash) |
+| `e` | edit |
+| `u` or `Ctrl+Z` | undo the last action and open its image again |
+| `v`, `←` `→` | view: labels, prediction, both, image only |
+
+| Review and editor | |
+|---|---|
+| `Tab` / `Shift+Tab` | next / previous person |
+| `z` / `0` | zoom in on the person / full picture; wheel and drag work too |
+| `h` | point names |
+
+| Editor | |
+|---|---|
+| `Enter` / `Esc` | save and go on / end adding, then leave |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
+| drag, `Shift`+drag, `Space`+drag | move a point or a side of the box / the person / the picture |
+| right-click, or `1` `2` `3` | point is visible, occluded, absent |
+| `[` `]`, arrows | previous, next point; nudge it by 1 px, with `Shift` by 5 |
+| `n`, `s`, `Backspace` | new person point by point; skip a point; go one back |
+| `x` / `p` | delete the person / use the prediction for them |
+| `f` / `b` | swap left and right / fit the box to the points |
+
+| Duplicates | |
+|---|---|
+| `d` / `a` | delete the duplicate / the other copy |
+| `k` | keep both |
+| hold `Space` | swap the two pictures in place, to see what differs |
 
 ## Notes
 
@@ -130,7 +202,14 @@ write-back for every dataset.
   single GPU job worker). Do not scale it with `--workers`.
 - Drops and dedup-deletes are soft (moved to each dataset's `.trash/`), not unlinked.
 - Stems are integer-sortable timestamp strings; the label format is YOLO-pose
-  (`0 cx cy w h x1 y1 v1 … x15 y15 v15`, normalized), box auto-fit to visible keypoints + 2% margin.
+  (`0 cx cy w h x1 y1 v1 … x15 y15 v15`, normalized).
+- Saving an edit writes the people nobody touched back byte for byte, and a changed one keeps
+  its class. Coordinates outside the image are clamped to it: a trainer drops the whole
+  image for one of them.
+- Rows with 50 columns, or 5 (a box without points), are read too. Any other row cannot be
+  shown: the image names it, and saving an edit removes it.
+- Labels, list files, `datasets.yaml` and `.plt-sync.json` (the commit a dataset was last
+  matched with) are replaced as a whole, so a crash or a full disk leaves the old version.
 
 ## Development
 

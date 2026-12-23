@@ -1,44 +1,70 @@
 import { useEffect, useState } from "react";
 import { stats as apiStats } from "./api";
+import { useSlow } from "./hooks";
 import type { Task } from "./types";
 
-const TASKS: { key: Task; label: string }[] = [
-  { key: "bad", label: "Review bad" },
-  { key: "model", label: "Review model" },
-  { key: "all", label: "Review all" },
+const TASKS: { key: Task; label: string; about: string }[] = [
+  { key: "bad", label: "Review bad",
+    about: "Images the oracle flagged because the model disagrees with the label, worst first." },
+  { key: "model", label: "Review model",
+    about: "Images labeled by a model (listed in model_labeled.txt) that nobody has checked yet." },
+  { key: "all", label: "Review all",
+    about: "Every image that nobody has reviewed yet." },
 ];
 
-export function TaskStep({ dataset, task, onTask }: {
-  dataset: string; task: Task | null; onTask: (t: Task) => void;
+export function taskLabel(task: Task): string {
+  return TASKS.find((t) => t.key === task)!.label;
+}
+
+type Stats = Awaited<ReturnType<typeof apiStats>>;
+
+export function TaskStep({ dataset, task, onTask, disabled = false }: {
+  dataset: string; task: Task | null; onTask: (t: Task) => void; disabled?: boolean;
 }) {
   // null means "the count could not be fetched" -- distinct from a real 0,
   // which is what disables the button. undefined means "still loading".
-  const [todo, setTodo] = useState<Record<string, number | null>>({});
+  const [stats, setStats] = useState<Partial<Record<Task, Stats | null>>>({});
   useEffect(() => {
-    if (!dataset) return;
     let cancelled = false;
-    void Promise.all(TASKS.map((t) =>
-      apiStats(dataset, t.key).then((s) => [t.key, s.todo] as const)
-        .catch(() => [t.key, null] as const)
-    )).then((pairs) => { if (!cancelled) setTodo(Object.fromEntries(pairs)); });
+    setStats({});
+    for (const { key } of TASKS) {
+      apiStats(dataset, key).catch(() => null)
+        .then((s) => { if (!cancelled) setStats((all) => ({ ...all, [key]: s })); });
+    }
     return () => { cancelled = true; };
   }, [dataset]);
 
-  function count(t: Task): string {
-    const n = todo[t];
-    if (n === undefined) return "…";
-    if (n === null) return "count unavailable";
-    return `${n} left`;
+  const slow = useSlow(TASKS.some((t) => stats[t.key] === undefined));
+
+  function count(s: Stats | null | undefined): string {
+    if (s === undefined) return "…";
+    if (s === null) return "count unavailable";
+    return `${s.todo.toLocaleString("en")} left` + (s.leased > 0 ? `, ${s.leased.toLocaleString("en")} open now` : "");
   }
 
   return (
     <div className="step-body">
-      {TASKS.map((t) => (
-        <button key={t.key} className={task === t.key ? "sel" : ""}
-                disabled={todo[t.key] === 0} onClick={() => onTask(t.key)}>
-          {t.label} <span className="muted">{count(t.key)}</span>
-        </button>
-      ))}
+      {slow && (
+        <p className="info" role="status">
+          Scanning {dataset}: opening a dataset for the first time reads every image, which can take a minute.
+        </p>
+      )}
+      <div className="options">
+        {TASKS.map((t) => {
+          const s = stats[t.key];
+          return (
+            <button key={t.key} className={`option${task === t.key ? " sel" : ""}`}
+                    aria-pressed={task === t.key}
+                    disabled={disabled || (s?.todo === 0 && s.leased === 0)} onClick={() => onTask(t.key)}>
+              <span className="option-title">{t.label}</span>
+              <span className="option-count">{count(s)}</span>
+              <span className="option-about">
+                {t.about}{t.key === "bad" && s?.total === 0 && " None yet: run the oracle in Tools."}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

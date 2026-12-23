@@ -1,14 +1,15 @@
-import datetime
-from sqlalchemy import select
+from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert
 from app.models import User
 
 
 def get_or_create_user(session, username: str) -> User:
-    user = session.execute(select(User).where(User.username == username)).scalars().first()
-    if user is None:
-        user = User(username=username)
-        session.add(user)
-    else:
-        user.last_seen = datetime.datetime.now(datetime.timezone.utc)
+    # One statement, so that two first logins under the same name cannot both
+    # try to create it.
+    user = session.execute(
+        insert(User).values(username=username)
+        .on_conflict_do_update(index_elements=[User.username],
+                               set_={"last_seen": func.now()})
+        .returning(User)).scalar_one()
     session.commit()
     return user

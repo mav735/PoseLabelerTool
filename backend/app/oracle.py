@@ -1,5 +1,33 @@
 import math
 
+_COLUMNS = 5 + 15 * 3
+
+
+def label_defect(text) -> str | None:
+    """Why the trainer would refuse this label file, or None if it would not.
+
+    The rules of ultralytics' verify_image_label. One bad row costs the whole
+    image: the trainer leaves it out with nothing but a line in its log.
+    """
+    rows = [line.split() for line in text.splitlines() if line.strip()]
+    for n, cols in enumerate(rows, 1):
+        if len(cols) != _COLUMNS:
+            return f"row {n} has {len(cols)} columns instead of {_COLUMNS}"
+        try:
+            values = [float(c) for c in cols]
+        except ValueError:
+            return f"row {n} has something that is not a number"
+        if not all(map(math.isfinite, values)):
+            return f"row {n} has a value that is not finite"
+        if values[0] % 1:
+            return f"row {n} has a class that is not a whole number"
+        if values[3] < 0 or values[4] < 0:
+            return f"row {n} has a box of negative size"
+        coords = values[1:5] + values[5::3] + values[6::3]
+        if min(values) < -0.01 or max(coords) > 1.01:
+            return f"row {n} has a value outside the image"
+    return None
+
 
 def bbox_iou(b1, b2) -> float:
     x1 = max(b1[0] - b1[2] / 2, b2[0] - b2[2] / 2)

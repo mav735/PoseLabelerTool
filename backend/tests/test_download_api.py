@@ -176,3 +176,23 @@ async def test_the_single_dataset_route_agrees_about_auth_required(client, catal
     single = (await client.get("/api/datasets/rust")).json()
     assert listed["auth_required"] is True
     assert single["auth_required"] == listed["auth_required"]
+
+
+@pytest.mark.anyio
+async def test_a_download_over_unsynced_work_is_refused(client, catalog_path, datasets_root):
+    from app.models import PendingChange
+    from app.sync_state import write_sync
+    d = datasets_root / "rust"
+    (d / "labels").mkdir(parents=True)
+    (d / "labels" / "1.txt").write_text("mine")
+    write_sync(d, revision="abc", completed=False)
+    catalog_path.write_text("datasets:\n  - name: rust\n    repo: a/b\nmodels: []\n")
+    with deps._session_factory() as s:
+        s.add(PendingChange(dataset="rust", path="labels/1.txt", op="add"))
+        s.commit()
+    r = await client.post("/api/datasets/rust/download")
+    assert r.status_code == 409
+    assert "never sent" in r.json()["detail"]
+    row = (await client.get("/api/datasets/rust")).json()
+    assert row["unlinked"] is True          # which is what offers the way out
+    assert (await client.post("/api/datasets/rust/resolve")).status_code == 200

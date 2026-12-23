@@ -102,3 +102,25 @@ async def test_malformed_catalog_still_lists_local_datasets(client, datasets_roo
     assert "on-disk" in names
     row = next(row for row in rows if row["name"] == "on-disk")
     assert row["catalog_error"] is not None
+
+
+@pytest.mark.anyio
+async def test_a_pasted_address_is_stored_as_owner_and_name(client):
+    r = await client.post("/api/datasets", json={
+        "name": " hands ", "repo": "https://huggingface.co/datasets/mav735/hands/tree/main"})
+    assert r.status_code == 200
+    rows = (await client.get("/api/datasets")).json()
+    assert [(r["name"], r["repo"]) for r in rows] == [("hands", "mav735/hands")]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body, reason", [
+    ({"name": "a", "repo": "https://github.com/a/b"}, "not a HuggingFace dataset"),
+    ({"name": "a", "repo": "hands"}, "not a HuggingFace dataset"),
+    ({"name": "a" * 65, "repo": "a/b"}, "64 characters at most"),
+])
+async def test_what_cannot_work_is_refused_with_a_reason(client, body, reason):
+    r = await client.post("/api/datasets", json=body)
+    assert r.status_code == 400
+    assert reason in r.json()["detail"]
+    assert (await client.get("/api/datasets")).json() == []

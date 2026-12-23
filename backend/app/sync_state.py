@@ -1,12 +1,23 @@
 """The `.plt-sync.json` marker that records how a dataset got here.
 
-Written by the download job. Its absence means the dataset was never
-downloaded — a purely local one — which is a complete, usable state. A
+Written by the download, sync and resolve jobs. Its absence means the dataset
+was never downloaded — a purely local one — which is a complete, usable state. A
 marker that exists but cannot be read, or says the download did not
 finish, means the opposite: we cannot vouch for what is on disk.
+
+Fields:
+    revision   the hub commit whose content is on this disk
+    completed  the download finished
+    diverged   the hub moved on without us; syncing waits for a resolve
+    push_id    names the commit we are about to make on top of `revision`, so
+               that it is recognised as ours if its answer gets lost
+    resolving  the hub commit a resolve is bringing in; until it finishes, the
+               disk holds files of both that and `revision`
 """
 import json
 from pathlib import Path
+
+from app.atomic import atomic_write
 
 SYNC_FILE = ".plt-sync.json"
 
@@ -22,10 +33,25 @@ def read_sync(dataset_dir) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def write_sync(dataset_dir, *, revision: str, completed: bool, diverged: bool = False) -> None:
+def _write(dataset_dir, data: dict) -> None:
     p = Path(dataset_dir) / SYNC_FILE
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"revision": revision, "completed": completed, "diverged": diverged}, indent=2))
+    atomic_write(p, json.dumps(data, indent=2))
+
+
+def write_sync(dataset_dir, *, revision: str, completed: bool, diverged: bool = False) -> None:
+    """Start over from a known state; `push_id` and `resolving` are dropped."""
+    _write(dataset_dir, {"revision": revision, "completed": completed, "diverged": diverged})
+
+
+def update_sync(dataset_dir, **fields) -> None:
+    """Change some fields and leave the others as they are."""
+    _write(dataset_dir, {**(read_sync(dataset_dir) or {}), **fields})
+
+
+def known_revision(dataset_dir) -> str | None:
+    """The hub commit this disk is based on, or None when nobody knows."""
+    return (read_sync(dataset_dir) or {}).get("revision") or None
 
 
 def is_complete(dataset_dir) -> bool:
@@ -49,6 +75,4 @@ def mark_diverged(dataset_dir) -> None:
     Divergence is about pushing, not about whether the local tree is usable,
     so `is_complete` must be unaffected.
     """
-    data = read_sync(dataset_dir) or {}
-    data["diverged"] = True
-    (Path(dataset_dir) / SYNC_FILE).write_text(json.dumps(data, indent=2))
+    update_sync(dataset_dir, diverged=True)

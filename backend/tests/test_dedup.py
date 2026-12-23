@@ -1,5 +1,5 @@
 import numpy as np
-from app.dedup import find_duplicates, diff
+from app.dedup import find_duplicates, diff, signature
 
 
 def test_diff():
@@ -15,3 +15,10 @@ def test_find_duplicates_collapses_runs():
     sigs = [base, near, near, far, near]       # idx0 ref; 1,2 dup of 0; 3 new ref; 4 (|1-50|=49) new ref
     dups = find_duplicates(sigs, thresh=3.0)
     assert dups == [(0, 1, 1.0), (0, 2, 1.0)]
+
+
+def test_an_unreadable_image_has_no_signature(tmp_path):
+    (tmp_path / "empty.jpg").write_bytes(b"")
+    (tmp_path / "broken.jpg").write_bytes(b"not a picture")
+    for name in ("empty", "broken", "gone"):
+        assert signature(tmp_path / f"{name}.jpg") is None

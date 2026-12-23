@@ -2,9 +2,11 @@ import pytest
 from types import SimpleNamespace
 from app.hf.download import ProgressSink, run_download
 from app.hf.fake import FakeHFClient
-from app.hf.client import HFAuthError, HFError
-from app.models import Job
-from app.sync_state import read_sync, is_complete
+from app.hf.client import HFAuthError, HFError, RemoteFile
+from app.hf.sync import SyncRefused
+from app.jobs import JobCanceled
+from app.models import Job, PendingChange
+from app.sync_state import read_sync, write_sync, is_complete
 
 
 def _cfg(root, catalog_path):
@@ -119,7 +121,8 @@ def test_running_out_of_space_names_both_numbers(db_session, tmp_path):
             on_bytes(512 * 1024 * 1024)      # 512 MB in, then the disk fills
         raise HFDiskFull("out of space")
 
-    client = FakeHFClient(size=1024 ** 3)
+    client = FakeHFClient()
+    client.list_files = lambda *a: {"images/1.jpg": RemoteFile(1024 ** 3, "")}
     client.snapshot = _partial_then_fail
     with pytest.raises(HFDiskFull) as ei:
         run_download(db_session, _cfg(tmp_path, cat), job, client)
@@ -152,7 +155,8 @@ def test_out_of_space_counts_bytes_still_buffered(db_session, tmp_path):
         on_bytes(half)        # buffered: inside the default 0.5s throttle window
         raise HFDiskFull("out of space")
 
-    client = FakeHFClient(size=3 * half)             # 1.5 GB needed
+    client = FakeHFClient()
+    client.list_files = lambda *a: {"images/1.jpg": RemoteFile(3 * half, "")}   # 1.5 GB
     client.snapshot = _two_reports_then_fail
     with pytest.raises(HFDiskFull) as ei:
         run_download(db_session, _cfg(tmp_path, cat), job, client)
@@ -276,33 +280,148 @@ def test_a_resumed_download_counts_bytes_already_on_disk(db_session, tmp_path):
     job = Job(dataset="rust", type="download", params={})
     db_session.add(job); db_session.commit()
 
-    client = FakeHFClient(files={"images/000/new.jpg": b"y" * 400}, size=1000)
+    write_sync(ds, revision="fakesha", completed=False)
+    client = FakeHFClient(files={"images/000/old.jpg": b"x" * 600,
+                                 "images/000/new.jpg": b"y" * 400})
+    whole = client.snapshot
+
+    def resume(repo_id, revision, local_dir, on_bytes=None, on_files=None):
+        assert job.processed == 600         # shown before the first new byte
+        whole(repo_id, revision, local_dir)
+        on_bytes(400)
+    client.snapshot = resume
     run_download(db_session, _cfg(tmp_path, cat), job, client)
     # 600 already present + 400 newly fetched == the full 1000, i.e. 100%.
     assert job.processed == 1000
     assert job.total == 1000
 
 
-def test_hf_cache_and_sync_marker_do_not_count_as_payload(db_session, tmp_path):
-    """`.cache/` holds incomplete blobs; counting it would overstate progress."""
-    from app.hf.download import _payload_bytes
-    from app.sync_state import write_sync
-    ds = tmp_path / "ds"
-    (ds / "images").mkdir(parents=True)
-    (ds / "images" / "a.jpg").write_bytes(b"x" * 100)
-    (ds / ".cache" / "huggingface" / "download").mkdir(parents=True)
-    (ds / ".cache" / "huggingface" / "download" / "blob.incomplete").write_bytes(b"z" * 5000)
-    write_sync(ds, revision="abc", completed=False)
-    assert _payload_bytes(ds) == 100
-
-
-def test_extra_files_cannot_push_progress_past_the_total(db_session, tmp_path):
-    cat = _catalog(tmp_path / "datasets.yaml")
-    ds = tmp_path / "rust"
-    (ds / "images").mkdir(parents=True)
-    (ds / "images" / "huge.jpg").write_bytes(b"x" * 5000)      # more than the repo
+def _job(db_session):
     job = Job(dataset="rust", type="download", params={})
     db_session.add(job); db_session.commit()
-    client = FakeHFClient(files={"images/new.jpg": b"y" * 10}, size=1000)
+    return job
+
+
+REPO = {"images/000/1.jpg": b"xxxx", "labels/000/1.txt": b"y"}
+
+
+def test_a_download_is_pinned_to_the_resolved_commit(db_session, tmp_path):
+    """Somebody pushes between "which commit?" and "give me the files"."""
+    cat = _catalog(tmp_path / "datasets.yaml")
+    client = FakeHFClient(files=REPO, sha="before")
+    ask = client.repo_sha
+
+    def ask_then_push(*args):
+        sha = ask(*args)
+        client.push({"labels/000/1.txt": b"newer"})
+        return sha
+    client.repo_sha = ask_then_push
+    run_download(db_session, _cfg(tmp_path, cat), _job(db_session), client)
+    assert read_sync(tmp_path / "rust")["revision"] == "before"
+    assert (tmp_path / "rust" / "labels/000/1.txt").read_bytes() == b"y"
+
+
+def test_missing_files_keep_the_dataset_incomplete(db_session, tmp_path):
+    """The library can return without an error and without the files."""
+    cat = _catalog(tmp_path / "datasets.yaml")
+    client = FakeHFClient(files=REPO)
+    whole = client.snapshot
+
+    def without_labels(repo_id, revision, local_dir, **progress):
+        whole(repo_id, revision, local_dir, **progress)
+        (tmp_path / "rust/labels/000/1.txt").unlink()
+    client.snapshot = without_labels
+    with pytest.raises(HFError, match="1 of 2 files did not arrive.*labels/000/1.txt"):
+        run_download(db_session, _cfg(tmp_path, cat), _job(db_session), client)
+    assert is_complete(tmp_path / "rust") is False
+
+
+def test_an_old_copy_of_the_same_size_is_fetched_again(db_session, tmp_path):
+    """When the library cannot ask about a file it keeps the copy on disk. Label
+    edits keep the file size, so only the content tells."""
+    cat = _catalog(tmp_path / "datasets.yaml")
+    ds = tmp_path / "rust"
+    (ds / "labels/000").mkdir(parents=True)
+    (ds / "labels/000/1.txt").write_bytes(b"o")
+    write_sync(ds, revision="older", completed=False)
+    client = FakeHFClient(files=REPO)
+    write = client._write
+    client._write = lambda d, name, blob: (
+        None if (d / name).exists() else write(d, name, blob))
+    run_download(db_session, _cfg(tmp_path, cat), _job(db_session), client)
+    assert (ds / "labels/000/1.txt").read_bytes() == b"y"
+    assert is_complete(ds) is True
+
+
+def test_a_download_refuses_to_overwrite_unsynced_work(db_session, tmp_path):
+    cat = _catalog(tmp_path / "datasets.yaml")
+    ds = tmp_path / "rust"
+    (ds / "labels/000").mkdir(parents=True)
+    (ds / "labels/000/1.txt").write_text("mine")
+    write_sync(ds, revision="fakesha", completed=False)
+    db_session.add(PendingChange(dataset="rust", path="labels/000/1.txt", op="add"))
+    with pytest.raises(SyncRefused, match="never sent"):
+        run_download(db_session, _cfg(tmp_path, cat), _job(db_session), FakeHFClient(files=REPO))
+    assert (ds / "labels/000/1.txt").read_text() == "mine"
+
+
+@pytest.mark.parametrize("marker", [None, ""])
+def test_a_download_refuses_files_of_unknown_origin(db_session, tmp_path, marker):
+    """No marker: somebody's own folder. An empty one: a full disk ate it."""
+    cat = _catalog(tmp_path / "datasets.yaml")
+    ds = tmp_path / "rust"
+    (ds / "labels/000").mkdir(parents=True)
+    (ds / "labels/000/1.txt").write_text("mine")
+    if marker is not None:
+        (ds / ".plt-sync.json").write_text(marker)
+    with pytest.raises(SyncRefused, match="Link it"):
+        run_download(db_session, _cfg(tmp_path, cat), _job(db_session), FakeHFClient(files=REPO))
+    assert (ds / "labels/000/1.txt").read_text() == "mine"
+
+
+def test_a_download_stops_when_canceled(db_session, tmp_path):
+    cat = _catalog(tmp_path / "datasets.yaml")
+    job = _job(db_session)
+    client = FakeHFClient(files=REPO)
+
+    def canceled_meanwhile(repo_id, revision, local_dir, on_bytes, on_files):
+        db_session.query(Job).update({"status": "canceled"})
+        db_session.commit()
+        try:
+            on_bytes(4)
+        except JobCanceled as e:
+            raise HFError(str(e))               # as the real client reports it
+    client.snapshot = canceled_meanwhile
+    with pytest.raises(JobCanceled):
+        run_download(db_session, _cfg(tmp_path, cat), job, client)
+    assert is_complete(tmp_path / "rust") is False
+
+
+def test_fetching_a_file_twice_cannot_push_progress_past_the_total(db_session, tmp_path):
+    cat = _catalog(tmp_path / "datasets.yaml")
+    job = _job(db_session)
+    client = FakeHFClient(files=REPO)
+    whole, calls = client.snapshot, []
+
+    def first_time_broken(repo_id, revision, local_dir, **progress):
+        whole(repo_id, revision, local_dir, **progress)
+        calls.append(revision)
+        if len(calls) == 1:
+            (tmp_path / "rust/images/000/1.jpg").write_bytes(b"oops")
+    client.snapshot = first_time_broken
     run_download(db_session, _cfg(tmp_path, cat), job, client)
-    assert job.processed <= job.total
+    assert len(calls) == 2
+    assert job.processed == job.total == 5
+
+
+def test_a_resumed_download_drops_what_the_repo_has_deleted_since(db_session, tmp_path):
+    cat = _catalog(tmp_path / "datasets.yaml")
+    ds = tmp_path / "rust"
+    client = FakeHFClient(files={**REPO, "images/000/2.jpg": b"bad frame"}, sha="s0")
+    client.snapshot("a/b", "s0", ds)
+    write_sync(ds, revision="s0", completed=False)
+    (ds / "images/000/3.jpg").write_text("put here by hand")
+    client.push({"images/000/2.jpg": None})
+    run_download(db_session, _cfg(tmp_path, cat), _job(db_session), client)
+    assert not (ds / "images/000/2.jpg").exists()
+    assert (ds / "images/000/3.jpg").exists()

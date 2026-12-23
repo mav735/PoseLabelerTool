@@ -1,106 +1,112 @@
 import { describe, it, expect } from "vitest";
-import { denormGT, nearestKpt, drawOverlay, drawEditor, type Scene } from "./render";
-import type { Instance } from "./types";
+import { ABSENT_COLOR, GT_COLOR, PRED_COLOR, SIDE_COLORS } from "./constants";
+import type { EInstance } from "./editor";
+import { denormGT, dotRadius, drawEditor, drawOverlay, SEL_BOX_COLOR, type Scene } from "./render";
 
-function fullInstance(): Instance {
-  return { cx: 0.5, cy: 0.5, w: 0.1, h: 0.4, kpts: Array.from({ length: 15 }, () => [0.5, 0.5, 2]) };
+/** Records what was painted, in which colour and at which strength. */
+function recorder() {
+  const ops: { op: string; color: string; alpha: number; args: unknown[] }[] = [];
+  const ctx = {
+    fillStyle: "", strokeStyle: "", lineWidth: 0, globalAlpha: 1, font: "", textBaseline: "",
+    beginPath() {}, moveTo() {}, lineTo() { path = "line"; }, arc() { path = "arc"; },
+    fill() { ops.push({ op: "fill:" + path, color: ctx.fillStyle, alpha: ctx.globalAlpha, args: [] }); },
+    stroke() { ops.push({ op: "stroke:" + path, color: ctx.strokeStyle, alpha: ctx.globalAlpha, args: [] }); },
+    strokeRect(...args: unknown[]) { ops.push({ op: "box", color: ctx.strokeStyle, alpha: ctx.globalAlpha, args }); },
+    fillRect(...args: unknown[]) { ops.push({ op: "square", color: ctx.fillStyle, alpha: ctx.globalAlpha, args }); },
+    strokeText() {},
+    fillText(...args: unknown[]) { ops.push({ op: "text", color: ctx.fillStyle, alpha: ctx.globalAlpha, args }); },
+  };
+  let path = "";
+  const count = (op: string, color?: string) => ops.filter((o) => o.op === op && (!color || o.color === color)).length;
+  return { ctx: ctx as unknown as CanvasRenderingContext2D, ops, count };
 }
 
-function mockCtx() {
-  const calls: Record<string, number> = {};
-  const rec = (k: string) => () => { calls[k] = (calls[k] || 0) + 1; };
+const T = { scale: 1, tx: 0, ty: 0 };
+function person(id = 0, v = 2, x = 100): EInstance {
   return {
-    calls,
-    beginPath: rec("beginPath"), moveTo: rec("moveTo"), lineTo: rec("lineTo"),
-    arc: rec("arc"), fill: rec("fill"), stroke: rec("stroke"),
-    strokeRect: rec("strokeRect"), fillText: rec("fillText"),
-    set fillStyle(_v: string) {}, set strokeStyle(_v: string) {}, set lineWidth(_v: number) {},
-    set font(_v: string) {}, set textBaseline(_v: string) {},
-  } as unknown as CanvasRenderingContext2D & { calls: Record<string, number> };
+    id, box: [x - 50, 50, x + 50, 250],
+    kpts: Array.from({ length: 15 }, (_, i) => ({ x, y: 60 + 10 * i, v })),
+  };
 }
+const scene = (gt: EInstance[], pred: EInstance[] = []): Scene => ({ gt, pred, imgW: 640, imgH: 640 });
 
 describe("render", () => {
-  it("denormGT scales kpts and box to pixels", () => {
-    const s = denormGT([fullInstance()], 640, 640);
-    expect(s[0].kpts[0]).toEqual({ x: 320, y: 320, v: 2 });
-    // box cx0.5 w0.1 -> x1=(0.5-0.05)*640=288, x2=(0.55)*640=352
-    expect(s[0].box).toEqual([288, 192, 352, 448]);
+  it("denormGT scales kpts and box to pixels and keeps the row", () => {
+    const kpts = Array.from({ length: 15 }, () => [0.5, 0.5, 2] as [number, number, number]);
+    const [p] = denormGT([{ cx: 0.5, cy: 0.5, w: 0.1, h: 0.4, kpts, src: 3 }], 640, 640);
+    expect(p.kpts[0]).toEqual({ x: 320, y: 320, v: 2 });
+    expect(p.box).toEqual([288, 192, 352, 448]);
+    expect([p.id, p.src]).toEqual([0, 3]);
   });
 
-  it("nearestKpt finds a kpt within threshold and null otherwise", () => {
-    const gt = denormGT([fullInstance()], 640, 640); // single kpt cluster at 320,320
-    expect(nearestKpt(gt, 322, 322, 1, 15)).toEqual({ i: 0, k: 0 });
-    expect(nearestKpt(gt, 0, 0, 1, 15)).toBeNull();
+  it("each view shows its own part", () => {
+    const boxes = (view: 0 | 1 | 2 | 3) => {
+      const r = recorder();
+      drawOverlay(r.ctx, T, scene([person()], [person()]), view);
+      return [r.count("box", GT_COLOR), r.count("box", PRED_COLOR), r.ops.length > 0];
+    };
+    expect(boxes(0)).toEqual([1, 0, true]);
+    expect(boxes(1)).toEqual([0, 1, true]);
+    expect(boxes(2)).toEqual([1, 1, true]);
+    expect(boxes(3)).toEqual([0, 0, false]);
   });
 
-  it("drawOverlay GT (view=0) draws GT box and dots", () => {
-    const scene: Scene = { gt: denormGT([fullInstance()], 640, 640), pred: [], imgW: 640, imgH: 640 };
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawOverlay(ctx, { scale: 1, tx: 0, ty: 0 }, scene, 0, null);
-    expect(ctx.calls.arc).toBeGreaterThan(0);   // dots drawn
-    expect(ctx.calls.strokeRect).toBe(1);       // one GT box
+  it("colours the limbs by side, and a prediction's lines in one colour", () => {
+    const r = recorder();
+    drawOverlay(r.ctx, T, scene([person()]), 0);
+    expect(r.count("stroke:line", SIDE_COLORS.left)).toBe(6);
+    expect(r.count("stroke:line", SIDE_COLORS.right)).toBe(6);
+    expect(r.count("stroke:line", SIDE_COLORS.mid)).toBe(2);
+    const p = recorder();
+    drawOverlay(p.ctx, T, scene([], [person()]), 1);
+    expect(p.count("stroke:line", PRED_COLOR)).toBe(14);
   });
 
-  it("drawOverlay PRED (view=1) draws nothing when pred is empty", () => {
-    const scene: Scene = { gt: denormGT([fullInstance()], 640, 640), pred: [], imgW: 640, imgH: 640 };
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawOverlay(ctx, { scale: 1, tx: 0, ty: 0 }, scene, 1, null);
-    expect(ctx.calls.strokeRect ?? 0).toBe(0);
-    expect(ctx.calls.arc ?? 0).toBe(0);
+  it("fills visible points and rings occluded ones", () => {
+    const seen = recorder(), hidden = recorder();
+    drawOverlay(seen.ctx, T, scene([person(0, 2)]), 0);
+    drawOverlay(hidden.ctx, T, scene([person(0, 1)]), 0);
+    expect([seen.count("fill:arc", SIDE_COLORS.left), seen.count("stroke:arc", SIDE_COLORS.left)]).toEqual([6, 0]);
+    expect([hidden.count("fill:arc", SIDE_COLORS.left), hidden.count("stroke:arc", SIDE_COLORS.left)]).toEqual([0, 6]);
   });
 
-  it("drawOverlay Clear (view=2) draws nothing", () => {
-    const scene: Scene = { gt: denormGT([fullInstance()], 640, 640), pred: [], imgW: 640, imgH: 640 };
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawOverlay(ctx, { scale: 1, tx: 0, ty: 0 }, scene, 2, null);
-    expect(ctx.calls.strokeRect ?? 0).toBe(0);
-    expect(ctx.calls.arc ?? 0).toBe(0);
+  it("shows absent points in the editor only, and never those without a place", () => {
+    const p = person(0, 0);
+    p.kpts[4] = { x: 0, y: 0, v: 0 };
+    const review = recorder(), editor = recorder();
+    drawOverlay(review.ctx, T, scene([p]), 0);
+    drawEditor(editor.ctx, T, [p], [], null);
+    expect(review.count("fill:arc")).toBe(0);
+    expect(editor.count("fill:arc", ABSENT_COLOR)).toBe(14);
   });
 
-  it("drawEditor draws gt + pred boxes", () => {
-    const inst = { kpts: Array.from({ length: 15 }, () => ({ x: 100, y: 100, v: 2 })), box: [90, 90, 110, 110] as [number, number, number, number] };
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(ctx, { scale: 1, tx: 0, ty: 0 }, [inst], [inst], null);
-    expect(ctx.calls.strokeRect).toBe(2); // one gt + one pred box
-    expect(ctx.calls.arc).toBeGreaterThan(0);
+  it("dims the others and marks the selected person", () => {
+    const r = recorder();
+    drawEditor(r.ctx, T, [person(0), person(1, 2, 400)], [person(0), person(1, 2, 400)], { id: 1, k: -1 });
+    expect(r.ops.filter((o) => o.op === "box" && o.color === SEL_BOX_COLOR)).toMatchObject([{ alpha: 1, args: [350, 50, 100, 200] }]);
+    expect(r.ops.filter((o) => o.op === "box" && o.color === GT_COLOR)).toMatchObject([{ alpha: 0.4 }]);
+    // Of the predictions, the one on the selected person stays at full strength.
+    expect(r.ops.filter((o) => o.op === "box" && o.color === PRED_COLOR).map((o) => o.alpha)).toEqual([0.4, 1]);
+    expect(r.count("square", SEL_BOX_COLOR)).toBe(8);
   });
 
-  const box1 = [90, 90, 110, 110] as [number, number, number, number];
-  const e = (hidden?: boolean) => ({ kpts: Array.from({ length: 15 }, () => ({ x: 100, y: 100, v: 2 })), box: box1, hidden });
-
-  it("drawEditor hides pred group when vis.pred=false", () => {
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(ctx, { scale: 1, tx: 0, ty: 0 }, [e()], [e()], null, { gt: true, pred: false });
-    expect(ctx.calls.strokeRect).toBe(1); // only gt box
+  it("offers no box handles in review", () => {
+    const r = recorder();
+    drawOverlay(r.ctx, T, scene([person()]), 0, { id: 0, k: -1 });
+    expect(r.count("box", SEL_BOX_COLOR)).toBe(1);
+    expect(r.count("square")).toBe(0);
   });
 
-  it("drawEditor hides gt group when vis.gt=false", () => {
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(ctx, { scale: 1, tx: 0, ty: 0 }, [e()], [e()], null, { gt: false, pred: true });
-    expect(ctx.calls.strokeRect).toBe(1); // only pred box
+  it("writes names only when asked", () => {
+    const off = recorder(), on = recorder();
+    drawOverlay(off.ctx, T, scene([person()]), 0);
+    drawOverlay(on.ctx, T, scene([person()]), 0, null, true);
+    expect([off.count("text"), on.count("text")]).toEqual([0, 15]);
   });
 
-  it("drawEditor skips per-instance hidden in a visible group", () => {
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(ctx, { scale: 1, tx: 0, ty: 0 }, [e(), e(true)], [], null, { gt: true, pred: true });
-    expect(ctx.calls.strokeRect).toBe(1); // 2 gt, 1 hidden -> 1 box
-  });
-
-  it("drawEditor draws keypoint names only when showNames=true", () => {
-    const off = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(off, { scale: 1, tx: 0, ty: 0 }, [e()], [], null);
-    expect(off.calls.fillText ?? 0).toBe(0); // default: no names
-
-    const on = mockCtx() as ReturnType<typeof mockCtx>;
-    drawEditor(on, { scale: 1, tx: 0, ty: 0 }, [e()], [], null, { gt: true, pred: true }, true);
-    expect(on.calls.fillText).toBe(15); // one label per visible kpt
-  });
-
-  it("drawOverlay PRED view skips v=0 keypoints", () => {
-    const predInst = { kpts: Array.from({ length: 15 }, (_, i) => ({ x: 10, y: 10, v: i < 3 ? 2 : 0 })), box: [0, 0, 20, 20] as [number, number, number, number] };
-    const scene = { gt: [], pred: [predInst], imgW: 640, imgH: 640 };
-    const ctx = mockCtx() as ReturnType<typeof mockCtx>;
-    drawOverlay(ctx, { scale: 1, tx: 0, ty: 0 }, scene, 1, null); // view 1 = PRED
-    expect(ctx.calls.arc).toBe(4); // only the 3 visible kpts drawn (kpt 0 gets 2 arcs: dot + white ring)
+  it("dots shrink with the person", () => {
+    expect(dotRadius([0, 0, 50, 100], 1)).toBe(2);
+    expect(dotRadius([0, 0, 50, 180], 1)).toBe(3);
+    expect(dotRadius([0, 0, 50, 180], 10)).toBe(4.5);
   });
 });

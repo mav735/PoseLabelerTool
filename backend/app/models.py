@@ -24,7 +24,7 @@ class User(Base):
 class Image(Base):
     __tablename__ = "images"
     dataset: Mapped[str] = mapped_column(String(64), primary_key=True)
-    stem: Mapped[str] = mapped_column(String(32), primary_key=True)
+    stem: Mapped[str] = mapped_column(String(128), primary_key=True)
     shard: Mapped[str] = mapped_column(String(8), default="")
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
@@ -33,6 +33,9 @@ class Image(Base):
     in_bad_labels: Mapped[bool] = mapped_column(Boolean, default=False)
     approved: Mapped[bool] = mapped_column(Boolean, default=False)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Why the oracle put this image into the "bad" task; None when it did not.
+    flag_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    flag_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=_now)
 
@@ -41,7 +44,7 @@ class Lease(Base):
     __tablename__ = "leases"
     id: Mapped[int] = mapped_column(primary_key=True)
     dataset: Mapped[str] = mapped_column(String(64))
-    stem: Mapped[str] = mapped_column(String(32))
+    stem: Mapped[str] = mapped_column(String(128))
     task: Mapped[str] = mapped_column(String(16))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     leased_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -58,10 +61,13 @@ class Review(Base):
     __tablename__ = "reviews"
     id: Mapped[int] = mapped_column(primary_key=True)
     dataset: Mapped[str] = mapped_column(String(64), index=True)
-    stem: Mapped[str] = mapped_column(String(32), index=True)
+    stem: Mapped[str] = mapped_column(String(128), index=True)
     task: Mapped[str] = mapped_column(String(16))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     action: Mapped[str] = mapped_column(String(16))
+    # The state this action replaced, so it can be undone: see actions.py.
+    before: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    undone_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -69,13 +75,15 @@ class DedupPair(Base):
     __tablename__ = "dedup_pairs"
     id: Mapped[int] = mapped_column(primary_key=True)
     dataset: Mapped[str] = mapped_column(String(64), index=True)
-    keeper_stem: Mapped[str] = mapped_column(String(32))
-    dup_stem: Mapped[str] = mapped_column(String(32), index=True)
+    keeper_stem: Mapped[str] = mapped_column(String(128))
+    dup_stem: Mapped[str] = mapped_column(String(128), index=True)
     diff: Mapped[float] = mapped_column(Float)
     pool: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(8), default="todo")
-    action: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    action: Mapped[str | None] = mapped_column(String(16), nullable=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    # When the pair was handed out; an abandoned one goes back to the queue.
+    leased_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Job(Base):
@@ -108,8 +116,8 @@ class PendingChange(Base):
 class PredCache(Base):
     __tablename__ = "pred_cache"
     dataset: Mapped[str] = mapped_column(String(64), primary_key=True)
-    stem: Mapped[str] = mapped_column(String(32), primary_key=True)
-    model_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    stem: Mapped[str] = mapped_column(String(128), primary_key=True)
+    model_key: Mapped[str] = mapped_column(String(255), primary_key=True)
     preds: Mapped[dict] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

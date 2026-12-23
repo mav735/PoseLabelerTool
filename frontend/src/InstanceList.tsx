@@ -5,10 +5,12 @@ export function InstanceList({
   instances,
   selected,
   onSelect,
+  onZoom,
 }: {
   instances: Instance[];
   selected: number | null;
   onSelect: (i: number | null) => void;
+  onZoom: (i: number) => void;
 }) {
   return (
     <div className="instance-list">
@@ -20,6 +22,7 @@ export function InstanceList({
           vs={inst.kpts.map((k) => k[2])}
           selected={selected === i}
           onSelect={() => onSelect(selected === i ? null : i)}
+          onZoom={() => onZoom(i)}
         />
       ))}
     </div>

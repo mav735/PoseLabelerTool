@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16
+    restart: unless-stopped
     environment:
       POSTGRES_USER: plt
       POSTGRES_PASSWORD: plt
@@ -15,13 +16,21 @@ services:
 
   backend:
     build: ./backend
+    restart: unless-stopped
+    # Root unless told otherwise, so that data written by earlier versions stays writable.
+    user: "${PLT_UID:-0}:${PLT_GID:-0}"
     environment:
+      # A user without an entry in the image has no home, and the libraries want a cache.
+      HOME: /tmp
       PLT_DATASETS_ROOT: /data/datasets
       PLT_MODELS_ROOT: /data/models
       PLT_CATALOG_PATH: /data/datasets/datasets.yaml
       PLT_DB_URL: postgresql+psycopg://plt:plt@db:5432/plt
       PLT_MIGRATE_DEFAULT_DATASET: ${MIGRATE_DEFAULT_DATASET:-default}
       PLT_HF_TOKEN: ${HF_TOKEN:-}
+      PLT_SYNC_ENABLED: ${PLT_SYNC_ENABLED:-true}
+      PLT_SYNC_DEBOUNCE_SECONDS: ${PLT_SYNC_DEBOUNCE_SECONDS:-60}
+      PLT_SYNC_MAX_PENDING: ${PLT_SYNC_MAX_PENDING:-50}
     volumes:
       - ${DATASETS_ROOT:?set DATASETS_ROOT in .env}:/data/datasets
       - ${MODELS_DIR:?set MODELS_DIR in .env}:/data/models
@@ -31,6 +40,7 @@ services:
 
   frontend:
     build: ./frontend
+    restart: unless-stopped
     ports:
       - "${APP_PORT:-8080}:80"
     depends_on:
