@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, describe, it, expect, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, it, expect, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { PoseEditor } from "./PoseEditor";
 import type { Box, EInstance } from "./editor";
-import type { Prediction } from "./prediction";
+import * as api from "./api";
+import type { Prediction, PredInstance } from "./prediction";
 
 // jsdom has no pointer events here, and no layout: a 640 x 640 canvas shows the
 // 640 x 640 image at 1:1.
@@ -17,6 +18,8 @@ afterAll(() => {
   delete (HTMLCanvasElement.prototype as { clientHeight?: number }).clientHeight;
 });
 
+beforeEach(() => { vi.spyOn(api, "listModels").mockReturnValue(new Promise(() => {})); });
+
 /** Head at the top left of the box, chest at the bottom right, the rest without a place. */
 function person(id: number, [x1, y1, x2, y2]: Box, src: number | undefined = id): EInstance {
   const kpts = Array.from({ length: 15 }, () => ({ x: 0, y: 0, v: 0 }));
@@ -26,13 +29,18 @@ function person(id: number, [x1, y1, x2, y2]: Box, src: number | undefined = id)
 }
 const A = () => person(0, [100, 100, 200, 300]);
 const B = () => person(1, [400, 100, 500, 300]);
-const ready = (...people: EInstance[]): Prediction => ({ status: "ready", people, error: "" });
+const ready = (...people: PredInstance[]): Prediction => ({ status: "ready", people, error: "" });
+/** What the model sees of somebody, with some points elsewhere. */
+function seen(id: number, like: EInstance, points: Record<number, [number, number]> = {}): PredInstance {
+  const kpts = like.kpts.map((k, i) => points[i] ? { x: points[i][0], y: points[i][1], v: 2 } : k);
+  return { id, conf: 0.9, box: like.box!, kpts };
+}
 
 function open(props: Partial<Parameters<typeof PoseEditor>[0]> = {}) {
   const onSave = vi.fn<(p: EInstance[]) => void>(), onCancel = vi.fn();
   const ui = (more = {}) => (
     <PoseEditor stem="100" imgW={640} imgH={640} img={null} gt0={[A(), B()]} pred={ready()}
-                onSave={onSave} onCancel={onCancel} {...props} {...more} />
+                onRetryPred={() => {}} model="a.pt" onModel={() => {}} onSave={onSave} onCancel={onCancel} {...props} {...more} />
   );
   const r = render(ui());
   const canvas = document.querySelector("canvas")!;
@@ -166,7 +174,7 @@ describe("PoseEditor: the pointer", () => {
     e.drag([2, 2], [50, 50]);
     fireEvent.click(screen.getAllByRole("button", { name: "hide" })[0]); // Player 1
     e.drag([100, 100], [150, 150]);
-    fireEvent.click(screen.getByRole("button", { name: /GT — hide/ }));
+    fireEvent.click(screen.getByRole("button", { name: /All labels — hide/ }));
     e.drag([400, 100], [450, 150]);
     fireEvent.contextMenu(e.canvas, { clientX: 400, clientY: 100, button: 2 });
     expect(e.saved()).toEqual([A(), B()]);
@@ -235,18 +243,16 @@ describe("PoseEditor: adding", () => {
     expect(p.kpts[0]).toEqual({ x: 300, y: 100, v: 2 });
   });
 
-  it("goes on with its own person after a second n, a selection and a promotion", () => {
-    const e = open({ pred: ready(person(0, [20, 400, 60, 500], undefined)) });
+  it("goes on with its own person after a second n and a selection", () => {
+    const e = open();
     press("n"); e.click(300, 100);
     press("n");
     fireEvent.click(screen.getByRole("button", { name: /Player 1/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Add Pred 1" }));
     e.click(300, 150);
     const saved = e.saved();
-    expect(saved).toHaveLength(4);
+    expect(saved).toHaveLength(3);
     expect(saved.slice(0, 2)).toEqual([A(), B()]);
     expect(saved[2].kpts[1]).toEqual({ x: 300, y: 150, v: 2 });
-    expect(saved[3].kpts[0]).toEqual({ x: 20, y: 400, v: 2 });
   });
 
   it("x while adding removes the new person and ends adding", () => {
@@ -302,42 +308,135 @@ describe("PoseEditor: keys on a point", () => {
   });
 });
 
-describe("PoseEditor: predictions", () => {
-  it("p replaces the selected person", () => {
-    const e = open({ pred: ready(person(0, [105, 110, 205, 310], undefined)) });
-    e.click(150, 200); press("p");
-    const [a] = e.saved();
-    expect(a).toMatchObject({ id: 0, src: 0, box: [105, 110, 205, 310] });
-    expect(screen.getByText("All predictions are used.")).toBeInTheDocument();
-  });
+describe("PoseEditor: suggestions", () => {
+  /** The model has A's head elsewhere, B as labelled, and one person more. */
+  const three = () => ready(seen(-1, A(), { 0: [150, 120] }), seen(-2, B()), seen(-3, person(9, [20, 400, 120, 500])));
+  const cards = () => [...document.querySelectorAll(".inst-label")].map((n) => n.textContent);
 
-  it("p says why it does nothing", () => {
-    const e = open({ pred: { status: "failed", people: [], error: "CUDA is out of memory" } });
+  it("p takes the selected person's, then goes on to whoever has one, then says that is all", () => {
+    const e = open({ pred: three() });
     press("p");
-    expect(screen.getByRole("status")).toHaveTextContent("The prediction failed.");
-    expect(screen.getByText(/CUDA is out of memory/)).toBeInTheDocument();
+    expect(screen.getByText("Player 1: head taken")).toBeInTheDocument();
+    expect(e.saved()[0]).toMatchObject({ id: 0, src: 0, kpts: [{ x: 150, y: 120, v: 2 }, ...A().kpts.slice(1)] });
+    press("p");
+    expect(e.saved()).toHaveLength(3);
+    expect(e.saved()[2].src).toBeUndefined();
+    press("p");
+    expect(screen.getByText("The model has nothing more to suggest.")).toBeInTheDocument();
+    press("z", { ctrlKey: true }); press("z", { ctrlKey: true });
     expect(e.saved()).toEqual([A(), B()]);
   });
 
-  it("dropping a card on the labels adds it", () => {
-    const e = open({ gt0: [], pred: ready(person(0, [50, 50, 90, 90], undefined)) });
-    fireEvent.drop(document.querySelector(".dropzone")!, { dataTransfer: { getData: () => "0" } });
-    expect(e.saved()).toHaveLength(1);
+  it("Shift+P takes everything as one step", () => {
+    const e = open({ pred: three() });
+    press("p", { shiftKey: true });
+    expect(e.saved()).toHaveLength(3);
+    expect(cards()).toEqual(["Player 1", "Player 2", "Player 3"]);
+    press("z", { ctrlKey: true });
+    expect(e.saved()).toEqual([A(), B()]);
   });
 
-  it("takes predictions that arrive while it is open", () => {
+  it("starts with the change made in review, which can be undone", () => {
+    const moved = { ...A(), kpts: seen(-1, A(), { 0: [150, 120] }).kpts };
+    const e = open({ start: { doc: { people: [moved, B()], add: null }, sel: { id: 0, k: 0 }, text: "Player 1: head taken" } });
+    expect(screen.getByText("Player 1: head taken")).toBeInTheDocument();
+    expect(e.saved()[0]).toEqual(moved);
+    press("z", { ctrlKey: true });
+    expect(e.saved()).toEqual([A(), B()]);
+    press("Escape");
+    expect(e.onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("a click on the model's point takes it, a drag from there moves the picture", () => {
+    const e = open({ pred: three() });
+    e.drag([150, 120], [190, 160]);
+    expect(e.saved()).toEqual([A(), B()]);
+    e.click(152, 120);
+    expect(e.saved()[0].kpts[0]).toEqual({ x: 150, y: 120, v: 2 });
+    e.click(20, 400);
+    expect(e.saved()).toHaveLength(3);
+  });
+
+  it("the labelled point is still the one to grab on its own dot", () => {
+    const e = open({ pred: ready(seen(-1, A(), { 0: [106, 121] })) });
+    e.drag([101, 101], [111, 111]);
+    expect(e.saved()[0].kpts[0]).toEqual({ x: 110, y: 110, v: 2 });
+  });
+
+  it("v takes them off the picture: nothing there reacts any more", () => {
+    const e = open({ pred: three() });
+    press("v");
+    expect(screen.getByRole("button", { name: /^Suggestions/ })).toHaveAttribute("aria-pressed", "false");
+    e.click(150, 120); e.click(20, 400);
+    expect(e.saved()).toEqual([A(), B()]);
+  });
+
+  it("does not argue with what the user has changed, also when the answer comes later", () => {
     const e = open({ pred: { status: "loading", people: [], error: "" } });
-    expect(screen.getByText("Waiting for the model…")).toBeInTheDocument();
-    e.update({ pred: ready(person(0, [50, 50, 90, 90], undefined)) });
-    expect(screen.getByText("Pred 1")).toBeInTheDocument();
+    expect(screen.getByText(/looking at the picture/)).toBeInTheDocument();
+    press("p");
+    expect(screen.getByText(/still looking/)).toBeInTheDocument();
+    e.drag([100, 100], [60, 60]);
+    e.click(450, 200); press("x");
+    e.update({ pred: three() });
+    expect(screen.getByText("✓ changed by you")).toBeInTheDocument();
+    expect(cards()).toEqual(["Player 1", "New · 0.90"]); // B was deleted, and stays deleted
+    expect(e.saved()).toEqual([{ ...A(), kpts: [{ x: 60, y: 60, v: 2 }, ...A().kpts.slice(1)], box: expect.anything() }]);
   });
 
-  it("group eyes: labels shown, predictions hidden, unless review showed them", () => {
-    open();
-    expect(screen.getByRole("button", { name: /^All/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /GT — hide/i })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Predicted — show/i }));
-    expect(screen.getByRole("button", { name: /Predicted — hide/i })).toBeInTheDocument();
+  it("another model changes nothing in the labels", () => {
+    const e = open({ pred: three() });
+    press("p"); e.drag([400, 100], [380, 100]);
+    const mine = e.saved();
+    e.update({ pred: { status: "loading", people: [], error: "" }, model: "b.pt" });
+    e.update({ pred: ready(), model: "b.pt" });
+    expect(e.saved()).toEqual(mine);
+    expect(screen.getAllByText("The model sees nobody here")).toHaveLength(2);
+  });
+
+  it("keeps quiet while somebody is being added", () => {
+    const e = open({ pred: three() });
+    press("n");
+    expect(cards()).toEqual(["Player 1", "Player 2"]);
+    e.click(150, 120); // the first point, not a suggestion
+    press("p");
+    expect(screen.getByText(/finish this person first/i)).toBeInTheDocument();
+    expect(document.querySelector(".addhud")).toHaveTextContent("2/15");
+    press("Escape");
+    expect(e.saved()).toHaveLength(3);
+    expect(e.saved().slice(0, 2)).toEqual([A(), B()]);
+    expect(cards()).toContain("New · 0.90");
+  });
+
+  it("does not offer points of a hidden person on the picture; taking them shows the person", () => {
+    const e = open({ pred: three() });
+    fireEvent.click(screen.getAllByRole("button", { name: "hide" })[0]);
+    e.click(150, 120);
+    expect(e.saved()).toEqual([A(), B()]);
+    press("p");
+    expect(screen.getAllByRole("button", { name: "hide" })).toHaveLength(2);
+  });
+
+  it("an extra person can be selected, but not edited before they are added", () => {
+    const e = open({ pred: three() });
+    press("Tab", { shiftKey: true });
+    expect(screen.getByRole("button", { name: /^New ·/ })).toHaveAttribute("aria-pressed", "true");
+    press("x"); press("f");
+    expect(screen.getByText("Press P to add this person first.")).toBeInTheDocument();
+    press("p");
+    expect(e.saved()).toHaveLength(3);
+    expect(screen.getByRole("button", { name: /^Player 3/ })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("while M is held, only the model's poses can be seen, and nothing can be grabbed", () => {
+    const e = open({ pred: three() });
+    press("m");
+    expect(screen.getByText("What the model sees")).toBeInTheDocument();
+    e.drag([100, 100], [150, 150]);
+    fireEvent.contextMenu(e.canvas, { clientX: 400, clientY: 100, button: 2 });
+    fireEvent.keyUp(document.body, { key: "m", code: "KeyM" });
+    expect(screen.queryByText("What the model sees")).toBeNull();
+    expect(e.saved()).toEqual([A(), B()]);
   });
 });
 

@@ -1,7 +1,10 @@
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { ApiError, cancelJob, dedupRelease, dedupReleaseOnExit, dedupResolve, explain, getPred, imageUrl, isLeased,
-         lease, listDatasets, listModels, login, startDatasetDownload, startJob, startModelDownload, startResolve,
-         startSync, submit, trashImageUrl, undo } from "./api";
+         lease, listDatasets, listDisputes, listImages, listModels, listReviewers, login, openImage, startDatasetDownload, startJob,
+         startModelDownload, startResolve, startSync, submit, thumbUrl, trashImageUrl, undo } from "./api";
+import type { Queue } from "./types";
+
+const all: Queue = { task: "all", order: "name" };
 
 function mockFetchOnce(body: unknown) {
   (globalThis.fetch as unknown) = vi.fn().mockResolvedValue({
@@ -29,14 +32,14 @@ describe("api", () => {
 
   it("lease returns payload and isLeased narrows it", async () => {
     mockFetchOnce({ stem: "100", width: 640, height: 640, instances: [], lease_id: 3 });
-    const r = await lease("people-v3", "model", 7);
+    const r = await lease("people-v3", { task: "model", order: "name" }, 7);
     expect(isLeased(r)).toBe(true);
     if (isLeased(r)) expect(r.lease_id).toBe(3);
   });
 
   it("lease empty pool returns {stem:null}", async () => {
     mockFetchOnce({ stem: null });
-    const r = await lease("people-v3", "all", 7);
+    const r = await lease("people-v3", all, 7);
     expect(isLeased(r)).toBe(false);
   });
 
@@ -84,7 +87,11 @@ describe("api", () => {
     ["dedupRelease", () => dedupRelease(5, 7), "/api/dedup/release", { pair_id: 5, user_id: 7 }],
     ["cancelJob", () => cancelJob(5), "/api/jobs/5/cancel", {}],
     ["startResolve", () => startResolve("a b"), "/api/datasets/a%20b/resolve", {}],
-    ["undo", () => undo({ dataset: "ds", task: "all", user_id: 7 }), "/api/undo", { dataset: "ds", task: "all", user_id: 7 }],
+    ["undo", () => undo({ dataset: "ds", ...all, user_id: 7 }), "/api/undo",
+      { dataset: "ds", task: "all", order: "name", user_id: 7 }],
+    ["openImage", () => openImage("ds", "100", 7), "/api/open", { dataset: "ds", stem: "100", user_id: 7 }],
+    ["submit with a question", () => submit({ dataset: "ds", stem: "100", user_id: 7, action: "unsure", comment: "who?" }),
+      "/api/submit", { dataset: "ds", stem: "100", user_id: 7, action: "unsure", comment: "who?" }],
   ])("%s posts what the server expects", async (_name, call, path, body) => {
     const f = mockFetchSpy({ ok: true });
     await call();
@@ -105,12 +112,25 @@ describe("api", () => {
     expect(trashImageUrl("a b", "100")).toBe("/api/trash/image/100?dataset=a%20b");
   });
 
-  it("sends the dataset when leasing", async () => {
+  it("asks for a page of the gallery, and leaves out the filters that are not set", async () => {
+    const f = mockFetchSpy({ total: 0, items: [] });
+    await listImages("a b", { status: "", user_id: undefined, action: "keep", q: "1_0%", offset: 60, limit: 60 });
+    expect(f.mock.calls[0][0]).toBe("/api/images?dataset=a%20b&action=keep&q=1_0%25&offset=60&limit=60");
+  });
+
+  it("escapes names in the addresses of the gallery", async () => {
+    expect(thumbUrl("a b", "1#2")).toBe("/api/thumb/1%232?dataset=a%20b");
+    const f = mockFetchSpy([]);
+    await listReviewers("a b");
+    expect(f.mock.calls[0][0]).toBe("/api/reviewers?dataset=a%20b");
+  });
+
+  it("sends the dataset and the queue when leasing", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ stem: null }) });
     vi.stubGlobal("fetch", fetchMock);
-    await lease("people-v3", "all", 1);
+    await lease("people-v3", { task: "all", order: "disputed" }, 1);
     const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body)).toEqual({ dataset: "people-v3", task: "all", user_id: 1 });
+    expect(JSON.parse(init.body)).toEqual({ dataset: "people-v3", task: "all", order: "disputed", user_id: 1 });
   });
 
   it("puts the dataset in the image url", () => {
@@ -164,6 +184,27 @@ describe("api", () => {
   });
 });
 
+describe("disputes", () => {
+  it("are fetched page by page, to the end", async () => {
+    const rows = [1, 2, 3].map((id) => ({ id }));
+    const f = vi.fn(async (path: string) => {
+      const from = Number(new URL(path, "http://x").searchParams.get("offset"));
+      return { ok: true, json: async () => ({ total: 3, items: rows.slice(from, from + 2) }) };
+    });
+    vi.stubGlobal("fetch", f);
+    expect(await listDisputes("a b")).toEqual(rows);
+    expect(f.mock.calls.map(([path]) => path)).toEqual([
+      "/api/checks?dataset=a%20b&status=disputed&offset=0", "/api/checks?dataset=a%20b&status=disputed&offset=2"]);
+  });
+
+  it("are not asked for without end when the list has become shorter", async () => {
+    const f = vi.fn(async () => ({ ok: true, json: async () => ({ total: 3, items: [] }) }));
+    vi.stubGlobal("fetch", f);
+    expect(await listDisputes("ds")).toEqual([]);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("failures", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -197,7 +238,7 @@ describe("failures", () => {
     const caught = vi.fn();
     void login("x").catch(caught);
     const leasing = vi.fn();
-    void lease("ds", "all", 1).catch(leasing);
+    void lease("ds", all, 1).catch(leasing);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(explain(caught.mock.calls[0][0])).toBe("The server took too long to answer.");
     expect(leasing).not.toHaveBeenCalled();

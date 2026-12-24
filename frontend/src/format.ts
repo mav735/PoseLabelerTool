@@ -31,6 +31,15 @@ export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
 }
 
+/** 9 of 50 -> "18%". Never "0%" for a few or "100%" for almost all, and "–" when there was nothing to count. */
+export function share(n: number, of: number): string {
+  if (of <= 0) return "–";
+  const pct = (n / of) * 100;
+  if (n > 0 && pct < 1) return "<1%";
+  if (n < of && pct > 99) return ">99%";
+  return `${Math.round(pct)}%`;
+}
+
 /** A number as people type it, "0,3" included. NaN when it is not one. */
 export function parseNumber(text: string): number {
   const t = text.trim().replace(",", ".");

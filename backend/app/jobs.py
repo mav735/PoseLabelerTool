@@ -8,7 +8,7 @@ from sqlalchemy import String, any_, case, literal, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import SQLAlchemyError
 from app import inference, oracle, dedup, dedup_queue, fswriter
-from app.labels import parse_label
+from app.labels import in_pixels
 from app.dataset import read_stem_list
 from app.dataset_paths import iter_image_files, image_path, label_path
 from app.datasets_mgr import safe_dataset_path, is_ready
@@ -67,7 +67,7 @@ def check_params(cfg, kind: str, params: dict) -> dict:
     if kind == "oracle":
         model = params.get("model")
         if not model or not isinstance(model, str):
-            raise ValueError("choose a model for the oracle")
+            raise ValueError("choose a model first")
         if not safe_model_path(cfg.models_root, model).is_file():
             raise ValueError(f"there is no model {model!r} on the server")
         return {"model": model, "mode": _choice(params, "mode", ("a", "b")),
@@ -84,7 +84,7 @@ def enqueue(session, dataset: str, kind: str, params: dict) -> Job:
     dedup_queue.advisory_lock(session, f"job:{kind}:{dataset}")
     if session.scalar(select(Job.id).where(Job.dataset == dataset, Job.type == kind,
                                            Job.status.in_(UNFINISHED)).limit(1)) is not None:
-        what = "the oracle" if kind == "oracle" else "a search for duplicates"
+        what = "a search for disputed images" if kind == "oracle" else "a search for duplicates"
         raise JobConflict(f"{what} is already queued or running for this dataset")
     job = Job(dataset=dataset, type=kind, params=params, status="queued")
     session.add(job)
@@ -136,16 +136,6 @@ def _ordered_images(ds_dir) -> list:
                   key=lambda p: (p[0], (0, int(p[1])) if p[1].isdigit() else (1, p[1])))
 
 
-def _gt_pixels(text, w, h):
-    out = []
-    for inst in parse_label(text):
-        out.append({
-            "bbox": (inst.cx * w, inst.cy * h, inst.w * w, inst.h * h),
-            "kpts": [(k.x * w, k.y * h, k.v) for k in inst.kpts],
-        })
-    return out
-
-
 def _load_frame(ds_dir, shard, stem):
     """(stem, defect, image, gt), or None when the image is gone.
 
@@ -166,7 +156,7 @@ def _load_frame(ds_dir, shard, stem):
     if image is None:
         return stem, None, None, None
     h, w = image.shape[:2]
-    return stem, None, image, _gt_pixels(text, w, h)
+    return stem, None, image, in_pixels(text, w, h)
 
 
 def _frames(ds_dir, pairs):

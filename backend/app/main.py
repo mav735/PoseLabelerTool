@@ -3,21 +3,25 @@ import hashlib
 import logging
 import os
 import threading
+from asyncio import get_running_loop
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException
+from typing import Annotated
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import func, inspect as sa_inspect, select, text as sa_text
+from sqlalchemy import func, inspect as sa_inspect, select, text as sa_text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DataError
+from starlette.staticfiles import NotModifiedResponse
 from app.deps import change_session, get_config, get_engine, get_session
-from app.models import (Lease, PredCache, Job, Image, DedupPair, PendingChange, User)
-from app.dataset import scan
+from app.models import (Check, Lease, PredCache, Job, Image, DedupPair, PendingChange, Review, User)
+from app.dataset import image_dims, scan
 from app.datasets_mgr import safe_dataset_path, is_ready
 from app.dataset_paths import image_path, trash_image_path
-from app import (actions, datasets_mgr, dedup_queue, fswriter, inference, leasing, users,
-                 jobs as jobs_mod)
+from app import (actions, datasets_mgr, dedup_queue, fswriter, gallery, inference, leasing,
+                 quality, users, jobs as jobs_mod)
 from app.catalog import (load_catalog_safe, add_dataset, is_repo_id, strip_hub_url,
                          DatasetEntry, CatalogError)
 from app.hf import changes
@@ -27,14 +31,21 @@ from app.hf.sync import refusal
 from app.models_fs import list_models, safe_model_path
 from app.payloads import label_payload
 from app.sync_state import is_diverged
-from app.schemas import (LoginReq, LeaseReq, HeartbeatReq, SubmitReq, UndoReq, ReleaseReq,
+from app.schemas import (Action, LoginReq, LeaseReq, HeartbeatReq, SubmitReq, UndoReq, ReleaseReq,
                          StemReq, PurgeReq, JobReq, DedupNextReq, DedupResolveReq,
-                         DedupReleaseReq, Task)
+                         DedupReleaseReq, OpenReq, SettleReq, ShareReq, Task)
 
 log = logging.getLogger(__name__)
 
 # The longest pause between automatic attempts at a sync that keeps failing.
 SYNC_BACKOFF_MAX = datetime.timedelta(hours=1)
+
+# The browser may keep a picture, but asks every time whether it is still the same.
+REVALIDATE = {"Cache-Control": "private, no-cache"}
+
+# A page of the gallery asks for 60 thumbnails at once. On the threads that answer
+# all other requests, a save would have to wait until they are done.
+_thumb_threads = ThreadPoolExecutor(4, thread_name_prefix="thumb")
 
 
 class _AddDatasetReq(BaseModel):
@@ -98,6 +109,8 @@ def _explained():
     """Turn what can go wrong with one image into an answer for the user."""
     try:
         yield
+    except actions.UnknownImage:
+        raise HTTPException(status_code=404, detail="unknown image")
     except leasing.Refused as e:
         raise HTTPException(status_code=409, detail=str(e))
     except OSError as e:
@@ -106,9 +119,42 @@ def _explained():
                             detail=f"The server could not write the files: {e.strerror}")
 
 
-def _image_response(path: Path) -> FileResponse:
+def _is_known(request: Request, etag: str) -> bool:
+    tags = request.headers.get("if-none-match", "").split(",")
+    return etag in (tag.strip().removeprefix("W/") for tag in tags)
+
+
+def _image_response(request: Request, path: Path) -> Response:
     kind = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-    return FileResponse(path, media_type=kind)
+    try:
+        response = FileResponse(path, media_type=kind, stat_result=path.stat(),
+                                headers=REVALIDATE)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="not found")
+    if _is_known(request, response.headers["etag"]):
+        return NotModifiedResponse(response.headers)
+    return response
+
+
+def _thumb_response(request: Request, session, dataset: str, stem: str) -> Response:
+    ds_dir = _dataset_dir(dataset)
+    row = session.get(Image, (dataset, stem))
+    if row is not None and not row.deleted:
+        path = image_path(ds_dir, row.shard, stem)
+    else:
+        path = trash_image_path(ds_dir, _trash_shard_for(session, ds_dir, dataset, stem), stem)
+    session.commit()            # frees the connection while the picture is made
+    try:
+        version = inference.file_version(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="not found")
+    headers = {**REVALIDATE, "ETag": f'"{version}-{gallery.THUMB_SIDE}"'}
+    if _is_known(request, headers["ETag"]):
+        return Response(status_code=304, headers=headers)
+    picture = gallery.thumbnail(path)
+    if picture is None:
+        raise HTTPException(status_code=422, detail="this image cannot be opened")
+    return Response(picture, media_type="image/jpeg", headers=headers)
 
 
 def due_datasets(session, cfg, now: datetime.datetime) -> list[str]:
@@ -256,30 +302,77 @@ def _setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def _lease_payload(session, cfg, dataset, task, user_id, *, resume=False):
-    """Lease an image and describe it, or None if this task has none left.
+def _leased_image(session, dataset: str, ds_dir: Path, user_id: int, take) -> Image | None:
+    """The image that `take` leases to the user, passing over any without a file."""
+    while (stem := take()) is not None:
+        img = _image_row(session, dataset, stem)
+        if image_path(ds_dir, img.shard, stem).exists():
+            return img
+        # Removed from the dataset by hand. A scan would take it out of the
+        # queue; nobody should have to look at an empty screen until then.
+        # Unless it was only taken ahead, and somebody has dropped it since and
+        # is just bringing it back: hence the lock and the second look.
+        leasing.lock_image(session, dataset, stem)
+        img.deleted = not image_path(ds_dir, img.shard, stem).exists()
+        session.execute(update(Lease).where(
+            Lease.dataset == dataset, Lease.stem == stem, Lease.user_id == user_id,
+            Lease.released_at.is_(None)).values(released_at=now_utc()))
+        session.commit()
+    return None
 
-    With `resume` an image the user already holds comes first: after a page
+
+def _payload(session, ds_dir: Path, img: Image, lease: Lease) -> dict:
+    """What the user of this lease gets to see. For a second look that is the image
+    as the first person got it, and nothing in here may tell the difference."""
+    before = None
+    if lease.check_id is not None:
+        before = session.get(Review, session.get(Check, lease.check_id).review_id).before
+    return {**label_payload(ds_dir, img, before), "lease_id": lease.id}
+
+
+def _lease_payload(session, cfg, body: LeaseReq | SubmitReq, *, resume=False):
+    """Lease an image of the queue in `body` and describe it, together with the
+    one after it. None if the queue has none left.
+
+    With `resume` an image the user already has open comes first: after a page
     reload they would otherwise wait for their own lease to expire. Not after a
     submit, or two tabs of one user would be handed the same image.
     """
-    ds_dir = safe_dataset_path(cfg.datasets_root, dataset)
-    while True:
-        args = (session, dataset, task, user_id, now_utc(), cfg.lease_timeout)
-        stem = (resume and leasing.resume(*args)) or leasing.acquire(*args)
-        if stem is None:
+    ds_dir = safe_dataset_path(cfg.datasets_root, body.dataset)
+
+    def take():
+        args = (session, body.dataset, body.task, body.user_id, now_utc(), cfg.lease_timeout)
+        return (resume and leasing.resume(*args)) or leasing.acquire(*args, body.order)
+
+    while (img := _leased_image(session, body.dataset, ds_dir, body.user_id, take)) is not None:
+        lease = session.scalars(select(Lease).where(
+            Lease.dataset == body.dataset, Lease.stem == img.stem, Lease.user_id == body.user_id,
+            Lease.released_at.is_(None))).one_or_none()
+        if lease is not None:       # a second look can be over already
+            return {**_payload(session, ds_dir, img, lease),
+                    "ahead": _ahead_payload(session, cfg, body)}
+    return None
+
+
+def _ahead_payload(session, cfg, body: LeaseReq | SubmitReq | UndoReq) -> dict | None:
+    """Lease the image after the one just handed out, for the browser to fetch.
+
+    That only saves time. If it fails, what was saved and handed out before must
+    not look failed, so call this last and never let it raise.
+    """
+    try:
+        ds_dir = safe_dataset_path(cfg.datasets_root, body.dataset)
+        img = _leased_image(
+            session, body.dataset, ds_dir, body.user_id,
+            lambda: leasing.acquire_ahead(session, body.dataset, body.task, body.user_id,
+                                          now_utc(), cfg.lease_timeout, body.order))
+        if img is None:
             return None
-        img = _image_row(session, dataset, stem)
-        lease = session.execute(select(Lease).where(
-            Lease.dataset == dataset, Lease.stem == stem,
-            Lease.user_id == user_id, Lease.released_at.is_(None))).scalars().one()
-        if image_path(ds_dir, img.shard, stem).exists():
-            return {**label_payload(ds_dir, img), "lease_id": lease.id}
-        # Removed from the dataset by hand. A scan would take it out of the
-        # queue; nobody should have to look at an empty screen until then.
-        img.deleted = True
-        lease.released_at = now_utc()
-        session.commit()
+        width, height = image_dims(image_path(ds_dir, img.shard, img.stem))
+        return {"stem": img.stem, "width": width, "height": height}
+    except Exception:
+        log.exception("no image ahead in %s", body.dataset)
+        return None
 
 
 def create_app() -> FastAPI:
@@ -526,10 +619,20 @@ def create_app() -> FastAPI:
         ds_dir = _dataset_dir(body.dataset)
         _require_user(session, body.user_id)
         _ensure_scanned(session, body.dataset, ds_dir)
-        payload = _lease_payload(session, get_config(), body.dataset, body.task,
-                                 body.user_id, resume=True)
+        payload = _lease_payload(session, get_config(), body, resume=True)
         return payload or {"stem": None, "held": leasing.held_by_others(
             session, body.dataset, body.task, body.user_id)}
+
+    @app.post("/api/open")
+    def open_image(body: OpenReq, session=Depends(get_session)):
+        ds_dir = _dataset_dir(body.dataset)
+        _require_user(session, body.user_id)
+        _ensure_scanned(session, body.dataset, ds_dir)
+        _image_row(session, body.dataset, body.stem)
+        with _explained():
+            img, lease_id = actions.open_image(session, body.dataset, ds_dir, body.stem,
+                                               body.user_id, now_utc(), get_config().lease_timeout)
+        return {**label_payload(ds_dir, img), "lease_id": lease_id}
 
     @app.post("/api/heartbeat")
     def heartbeat(body: HeartbeatReq, session=Depends(get_session)):
@@ -543,16 +646,20 @@ def create_app() -> FastAPI:
         _require_user(session, body.user_id)
         if body.action in ("edit", "replace") and body.instances is None:
             raise HTTPException(status_code=422, detail=f"{body.action} needs instances")
-        _image_row(session, body.dataset, body.stem)
+        if not fswriter.is_valid_stem(body.stem):
+            raise HTTPException(status_code=400, detail="bad stem")
         with _explained():
             actions.apply_action(
-                session, body.dataset, ds_dir, body.stem, body.task, body.user_id,
-                body.action, body.instances and [i.model_dump() for i in body.instances],
-                now_utc())
+                session, body.dataset, ds_dir, body.stem, body.task or leasing.OPEN,
+                body.user_id, body.action,
+                body.instances and [i.model_dump() for i in body.instances],
+                now_utc(), body.comment, body.version)
+        if body.task is None:
+            return {"next": None}
         # The work is saved. Whatever happens from here on, the answer has to
         # say so, or the user does it again.
         try:
-            payload = _lease_payload(session, cfg, body.dataset, body.task, body.user_id)
+            payload = _lease_payload(session, cfg, body)
             if payload:
                 return {"next": payload}
             return {"next": None, "held": leasing.held_by_others(
@@ -568,23 +675,84 @@ def create_app() -> FastAPI:
         try:
             with _explained():
                 img, lease_id, action = actions.undo_last(
-                    session, body.dataset, ds_dir, body.task, body.user_id,
+                    session, body.dataset, ds_dir, body.task or leasing.OPEN, body.user_id,
                     body.lease_id, now_utc(), get_config().lease_timeout)
         except actions.NothingToUndo:
             raise HTTPException(status_code=404, detail="nothing to undo")
-        return {**label_payload(ds_dir, img), "lease_id": lease_id, "undone": action}
+        payload = {**_payload(session, ds_dir, img, session.get(Lease, lease_id)), "undone": action}
+        if body.task is not None:
+            payload["ahead"] = _ahead_payload(session, get_config(), body)
+        return payload
 
     @app.post("/api/release")
     def release(body: ReleaseReq, session=Depends(get_session)):
         return {"ok": leasing.release(session, body.lease_id, now_utc())}
 
-    @app.get("/api/image/{stem}")
-    def get_image(stem: str, dataset: str, session=Depends(get_session)):
+    @app.get("/api/images")
+    def images_list(dataset: str, status: gallery.Status = "", user_id: int | None = None,
+                    action: Action | None = None, q: str = "", sort: gallery.Sort = "name",
+                    offset: Annotated[int, Query(ge=0)] = 0,
+                    limit: Annotated[int, Query(ge=1, le=200)] = 60,
+                    session=Depends(get_session)):
         ds_dir = _dataset_dir(dataset)
-        p = image_path(ds_dir, _shard_for(session, dataset, stem), stem)
-        if not p.exists():
-            raise HTTPException(status_code=404, detail="not found")
-        return _image_response(p)
+        _ensure_scanned(session, dataset, ds_dir)
+        return gallery.page(session, ds_dir, dataset, now_utc(), status=status, user_id=user_id,
+                            action=action, q=q, sort=sort, offset=offset, limit=limit)
+
+    @app.get("/api/reviewers")
+    def reviewers_list(dataset: str, session=Depends(get_session)):
+        _dataset_dir(dataset)
+        return gallery.reviewers(session, dataset)
+
+    @app.get("/api/quality")
+    def get_quality(dataset: str, session=Depends(get_session)):
+        _dataset_dir(dataset)
+        return quality.overview(session, dataset)
+
+    @app.post("/api/quality")
+    def set_quality(body: ShareReq, session=Depends(get_session)):
+        _dataset_dir(body.dataset)
+        quality.set_share(session, body.dataset, body.share)
+        return {"ok": True}
+
+    @app.get("/api/checks")
+    def checks_list(dataset: str, status: quality.Finished = "disputed",
+                    offset: Annotated[int, Query(ge=0)] = 0,
+                    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+                    session=Depends(get_session)):
+        _dataset_dir(dataset)
+        return quality.answered(session, dataset, status, offset, limit)
+
+    def _answered_check(session, check_id: int) -> tuple[Check, Path]:
+        """Nobody hears of a check before it has its answer."""
+        check = session.get(Check, check_id)
+        if check is None or check.answer_id is None:
+            raise HTTPException(status_code=404, detail="unknown check")
+        return check, _dataset_dir(check.dataset)
+
+    @app.get("/api/checks/{check_id}")
+    def check_get(check_id: int, session=Depends(get_session)):
+        check, ds_dir = _answered_check(session, check_id)
+        return quality.info(session, ds_dir, check)
+
+    @app.post("/api/checks/{check_id}/settle")
+    def check_settle(check_id: int, body: SettleReq, session=Depends(get_session)):
+        _require_user(session, body.user_id)
+        check, ds_dir = _answered_check(session, check_id)
+        with _explained():
+            actions.settle(session, ds_dir, check.id, body.user_id, body.choice, now_utc())
+        return {"ok": True}
+
+    @app.get("/api/thumb/{stem}")
+    async def get_thumb(request: Request, stem: str, dataset: str, session=Depends(get_session)):
+        return await get_running_loop().run_in_executor(
+            _thumb_threads, _thumb_response, request, session, dataset, stem)
+
+    @app.get("/api/image/{stem}")
+    def get_image(request: Request, stem: str, dataset: str, session=Depends(get_session)):
+        path = image_path(_dataset_dir(dataset), _shard_for(session, dataset, stem), stem)
+        session.commit()        # frees the connection while the file is sent
+        return _image_response(request, path)
 
     @app.get("/api/label/{stem}")
     def get_label(stem: str, dataset: str, session=Depends(get_session)):
@@ -606,15 +774,16 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail="bad model path")
         if not model_path.is_file():
             raise HTTPException(status_code=404, detail=f"there is no model {model!r} on the server")
-        # A model file is replaced under the same name after every training.
-        key = {"dataset": dataset, "stem": stem,
-               "model_key": f"{model}@{inference.file_version(model_path)}"}
-        cached = session.get(PredCache, key)
-        if cached:
-            return cached.preds["instances"]
         img = image_path(ds_dir, _shard_for(session, dataset, stem), stem)
         if not img.exists():
             raise HTTPException(status_code=404, detail="image not found")
+        # A model file is replaced under the same name after every training, and a
+        # picture can be replaced, too.
+        versions = f"{inference.file_version(model_path)}@{inference.file_version(img)}"
+        key = {"dataset": dataset, "stem": stem, "model_key": f"{model}@{versions}"}
+        cached = session.get(PredCache, key)
+        if cached:
+            return cached.preds["instances"]
         session.commit()        # frees the connection while the model works
         try:
             m = inference.load_model(str(model_path))
@@ -644,9 +813,9 @@ def create_app() -> FastAPI:
         return {"stems": fswriter.list_trash(_dataset_dir(dataset))}
 
     @app.get("/api/trash/image/{stem}")
-    def trash_image(stem: str, dataset: str, session=Depends(get_session)):
+    def trash_image(request: Request, stem: str, dataset: str, session=Depends(get_session)):
         ds_dir = _dataset_dir(dataset)
-        return _image_response(trash_image_path(
+        return _image_response(request, trash_image_path(
             ds_dir, _trash_shard_for(session, ds_dir, dataset, stem), stem))
 
     @app.post("/api/trash/restore")

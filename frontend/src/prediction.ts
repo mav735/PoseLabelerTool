@@ -1,49 +1,61 @@
-import { useEffect, useState } from "react";
 import { explain, getPred } from "./api";
 import { NUM_KPTS } from "./constants";
-import { fitBox, type EInstance } from "./editor";
-import type { Kpt } from "./types";
+import type { Box, EInstance } from "./editor";
+import { useFetched } from "./fetched";
+import type { PredPerson } from "./types";
+
+/** One person as the model sees them, inside the image. The id is below zero and
+    is never used again, so it fits next to the ids of labelled people. */
+export interface PredInstance extends EInstance { box: Box; conf: number; }
 
 export interface Prediction {
   /** "off": no model is chosen. */
   status: "off" | "loading" | "ready" | "failed";
-  people: EInstance[];
+  people: PredInstance[];
   error: string;
 }
 
-const NONE: Prediction = { status: "off", people: [], error: "" };
-const LOADING: Prediction = { status: "loading", people: [], error: "" };
+/** Why there is nothing to take, as a sentence. */
+export const NOT_READY = {
+  off: "No model is chosen, so nothing is suggested.",
+  loading: "The model is still looking at this picture.",
+  failed: "The model failed on this picture.",
+};
 
-function toPeople(raw: { kpts: Kpt[] }[], w: number, h: number): EInstance[] {
-  return raw.map((p, id) => {
-    const kpts = Array.from({ length: NUM_KPTS }, (_, k) => {
-      const [x, y, v] = p.kpts[k] ?? [0, 0, 0];
-      return { x, y, v };
-    });
-    return { id, kpts, box: fitBox(kpts, w, h) };
-  });
+interface Subject { stem: string; width: number; height: number; }
+
+/** Small, so also those of another model, for switching back and forth. */
+const KEPT = 12;
+
+let lastId = 0;
+
+export function toPeople(raw: PredPerson[], w: number, h: number): PredInstance[] {
+  const x = (v: number) => Math.min(w, Math.max(0, v)), y = (v: number) => Math.min(h, Math.max(0, v));
+  return raw.map((p) => ({
+    id: --lastId,
+    conf: p.conf,
+    box: [x(p.box[0]), y(p.box[1]), x(p.box[2]), y(p.box[3])],
+    kpts: Array.from({ length: NUM_KPTS }, (_, k) => {
+      const [px, py, v] = p.kpts[k] ?? [0, 0, 0];
+      return { x: x(px), y: y(py), v };
+    }),
+  }));
 }
 
-/** The model's people for one image. Like useImage, it never returns an answer for another image. */
-export function usePrediction(dataset: string, image: { stem: string; width: number; height: number },
-                              model: string): { pred: Prediction; retry: () => void } {
-  const key = JSON.stringify([dataset, image.stem, model]);
-  const [state, setState] = useState<{ key: string; pred: Prediction }>({ key, pred: LOADING });
-  const [attempt, setAttempt] = useState(0);
-  const { stem, width, height } = image;
-  useEffect(() => {
-    if (!model) return;
-    let alive = true;
-    const done = (pred: Prediction) => { if (alive) setState({ key, pred }); };
-    done(LOADING);
-    getPred(dataset, stem, model).then(
-      (raw) => done({ status: "ready", people: toPeople(raw, width, height), error: "" }),
-      (e) => done({ status: "failed", people: [], error: explain(e) }),
-    );
-    return () => { alive = false; };
-  }, [key, attempt, dataset, stem, model, width, height]);
+/** The model's people for one image. Like useImage, it never returns an answer
+    for another image or model, and `ahead` gets one in advance. */
+export function usePrediction(dataset: string, image: Subject, model: string | null):
+    { pred: Prediction; retry: () => void; ahead: (image: Subject) => void } {
+  const keyOf = (i: Subject) => JSON.stringify([dataset, i.stem, model]);
+  const get = (i: Subject) => async () => toPeople(await getPred(dataset, i.stem, model ?? ""), i.width, i.height);
+  const { answer, retry, ahead } = useFetched(model ? keyOf(image) : null, get(image), KEPT);
   return {
-    pred: !model ? NONE : state.key === key ? state.pred : LOADING,
-    retry: () => setAttempt((n) => n + 1),
+    pred: {
+      status: model ? answer.status : "off",
+      people: answer.value ?? [],
+      error: answer.status === "failed" ? explain(answer.error) : "",
+    },
+    retry,
+    ahead: (next) => { if (model) ahead(keyOf(next), get(next)); },
   };
 }

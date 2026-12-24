@@ -23,7 +23,9 @@ def iou(a, b) -> float:
     return inter / (area_a + area_b - inter)
 
 
-def suppress_overlaps(preds, iou_thr=0.0):
+def suppress_overlaps(preds, iou_thr):
+    """Of several predictions of one person keep the surest. People who merely
+    stand close together overlap less than that and all stay."""
     order = sorted(preds, key=lambda p: p[1], reverse=True)
     kept = []
     for p in order:
@@ -34,7 +36,7 @@ def suppress_overlaps(preds, iou_thr=0.0):
 
 def pred_to_instances(preds):
     out = []
-    for _box, _conf, kpts in preds:
+    for box, conf, kpts in preds:
         inst = []
         for k in range(min(15, len(kpts))):
             kx, ky, kc = float(kpts[k][0]), float(kpts[k][1]), float(kpts[k][2])
@@ -42,7 +44,7 @@ def pred_to_instances(preds):
             inst.append([kx, ky, v])
         while len(inst) < 15:
             inst.append([0.0, 0.0, 0])
-        out.append({"kpts": inst})
+        out.append({"kpts": inst, "box": [float(v) for v in box], "conf": float(conf)})
     return out
 
 
@@ -99,7 +101,7 @@ def read_image(path):
 def _predict(model, source, conf, iou_thr) -> list:
     with _predict_lock:
         results = model.predict(source, imgsz=640, conf=conf, iou=iou_thr, verbose=False, device=device())
-    return [suppress_overlaps(_people(r)) for r in results]
+    return [suppress_overlaps(_people(r), iou_thr) for r in results]
 
 
 def _people(result) -> list:

@@ -5,7 +5,7 @@ import { plural } from "./format";
 import { useHotkeys } from "./hotkeys";
 import { useSlow } from "./hooks";
 import { Problem } from "./Problem";
-import { denormGT, drawOverlay } from "./render";
+import { denormGT, drawScene } from "./render";
 import type { LabelPayload } from "./types";
 
 type Side = "keeper" | "dup";
@@ -236,9 +236,8 @@ function Frame({ dataset, stem, title, approved, onPicture }: {
       ctx.scale(dpr, dpr);
       // The same fit as `object-fit: contain` gives the picture underneath.
       const scale = Math.min(cw / label.width, ch / label.height);
-      drawOverlay(ctx, { scale, tx: (cw - label.width * scale) / 2, ty: (ch - label.height * scale) / 2 },
-        { gt: denormGT(label.instances, label.width, label.height), pred: [], imgW: label.width, imgH: label.height },
-        0, null);
+      drawScene(ctx, { scale, tx: (cw - label.width * scale) / 2, ty: (ch - label.height * scale) / 2 },
+        { people: denormGT(label.instances, label.width, label.height) });
     };
     const ro = new ResizeObserver(draw);         // also fires once at the start
     ro.observe(canvas);

@@ -332,3 +332,47 @@ def test_shard_column_added_and_backfilled_empty(clean_db):
             "SELECT is_nullable FROM information_schema.columns "
             "WHERE table_name='images' AND column_name='shard'").scalar()
         assert nullable == "NO"
+
+
+def _index_where(engine, name):
+    with engine.connect() as conn:
+        return conn.exec_driver_sql("SELECT pg_get_expr(indpred, indrelid) FROM pg_index "
+                                    "WHERE indexrelid = %s::regclass", (name,)).scalar()
+
+
+def test_partial_indexes_cover_the_same_rows_in_both_schemas(clean_db):
+    names = ("uq_active_lease_stem", "ix_reviews_standing", "uq_unsettled_check")
+    command.upgrade(_alembic_cfg(), "head")
+    migrated = [_index_where(clean_db, name) for name in names]
+    with clean_db.begin() as conn:
+        conn.exec_driver_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+    Base.metadata.create_all(clean_db)
+    assert [_index_where(clean_db, name) for name in names] == migrated
+    assert None not in migrated
+
+
+def test_going_back_from_second_looks_leaves_no_answer_behind(clean_db):
+    """Without its column a second look would be the latest decision about the image."""
+    command.upgrade(_alembic_cfg(), "0007_queue_and_questions")
+    before = _index_where(clean_db, "ix_reviews_standing")
+    with clean_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO users (username) VALUES ('anna'), ('boris')")
+        conn.exec_driver_sql("INSERT INTO reviews (dataset, stem, task, user_id, action) "
+                             "VALUES ('ds', '100', 'all', 1, 'keep')")
+    command.upgrade(_alembic_cfg(), "head")
+    with clean_db.begin() as conn:
+        assert conn.exec_driver_sql("SELECT second_look FROM reviews").scalar() is False
+        conn.exec_driver_sql("INSERT INTO reviews (dataset, stem, task, user_id, action, second_look) "
+                             "VALUES ('ds', '100', 'all', 2, 'drop', true)")
+        conn.exec_driver_sql("INSERT INTO checks (dataset, stem, review_id, answer_id) "
+                             "VALUES ('ds', '100', 1, 2), ('ds', '200', 1, NULL)")
+        conn.exec_driver_sql("INSERT INTO leases (dataset, stem, task, user_id, expires_at, check_id) "
+                             "VALUES ('ds', '200', 'all', 2, now(), 2), ('ds', '300', 'all', 1, now(), NULL)")
+    command.downgrade(_alembic_cfg(), "0007_queue_and_questions")
+    with clean_db.begin() as conn:
+        assert conn.exec_driver_sql("SELECT user_id, action FROM reviews").all() == [(1, "keep")]
+        assert conn.exec_driver_sql(
+            "SELECT stem FROM leases WHERE released_at IS NULL").scalars().all() == ["300"]
+    assert _index_where(clean_db, "ix_reviews_standing") == before
+    assert "checks" not in inspect(clean_db).get_table_names()
+    command.upgrade(_alembic_cfg(), "head")

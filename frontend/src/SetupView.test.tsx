@@ -13,9 +13,9 @@ const linked: DatasetInfo = { ...ready, repo: "a/b", sync_enabled: true, sync_co
 
 function setup(props = {}) {
   return render(
-    <SetupView user={user} dataset="" model={null} task={null}
-      onDataset={vi.fn()} onModel={vi.fn()} onTask={vi.fn()}
-      onStart={vi.fn()} onTools={vi.fn()} onDedup={vi.fn()} onSwitchUser={vi.fn()} {...props} />);
+    <SetupView user={user} dataset="" model={null} queue={{ task: "all", order: "name" }}
+      onDataset={vi.fn()} onModel={vi.fn()} onQueue={vi.fn()}
+      onStart={vi.fn()} onGallery={vi.fn()} onTools={vi.fn()} onDedup={vi.fn()} onQuality={vi.fn()} onSwitchUser={vi.fn()} {...props} />);
 }
 
 function datasets(...rows: DatasetInfo[]) { return vi.spyOn(api, "listDatasets").mockResolvedValue(rows); }
@@ -30,22 +30,24 @@ beforeEach(() => {
   datasets(ready, absent);
   jobs();
   vi.spyOn(api, "listModels").mockResolvedValue([{ name: "y.pt", path: "y.pt" }]);
-  vi.spyOn(api, "stats").mockResolvedValue({ total: 10, done: 2, leased: 0, todo: 8 });
+  vi.spyOn(api, "stats").mockResolvedValue({ total: 10, done: 2, leased: 0, todo: 8, unsure: 0, disputed: 0 });
 });
 
 describe("SetupView: steps", () => {
-  it("locks the model and task steps until a dataset is ready", async () => {
+  it("locks the queue until a dataset is ready", async () => {
     setup();
     await screen.findByText("people-v3");
-    expect(screen.getByTestId("step-model")).toBeDisabled();
-    expect(screen.getByTestId("step-task")).toBeDisabled();
+    expect(screen.getByTestId("step-queue")).toBeDisabled();
+    expect(await button(/start reviewing/i)).toBeDisabled();
+    expect(await button("Gallery")).toBeDisabled();
   });
 
-  it("unlocks the later steps for the dataset of the last session", async () => {
+  it("goes straight to the queue for the dataset of the last session", async () => {
     setup({ dataset: "people-v3" });
     expect(await screen.findByText("people-v3 · 4 B")).toBeInTheDocument();
-    expect(screen.getByTestId("step-task")).toBeEnabled();
-    expect(await button(/review all/i)).toBeInTheDocument();
+    expect(await button(/all images 8 left/i)).toBeInTheDocument();
+    expect(await button(/start reviewing/i)).toBeEnabled();
+    expect(await button("Gallery")).toBeEnabled();
   });
 
   it("opens an unlocked step from the keyboard", async () => {
@@ -56,38 +58,29 @@ describe("SetupView: steps", () => {
     expect(await screen.findByText("hands-v1")).toBeInTheDocument();
   });
 
-  it("marks only the choices that were made", async () => {
-    setup({ dataset: "people-v3" });
+  it("sums up the steps that are closed, and marks what is settled", async () => {
+    setup({ dataset: "people-v3", queue: { task: "model", order: "disputed" } });
     await screen.findByText("people-v3 · 4 B");
     expect(screen.getByTestId("step-dataset")).toHaveTextContent("✓");
-    expect(screen.getByTestId("step-model")).not.toHaveTextContent("✓");
-    expect(screen.getByTestId("step-model")).toHaveTextContent("optional");
-    expect(screen.getByTestId("step-task")).not.toHaveTextContent("✓");
-  });
-
-  it("counts going without a model as a choice", async () => {
-    setup({ dataset: "people-v3", model: "", task: "all" });
-    await screen.findByText("people-v3 · 4 B");
-    expect(screen.getByTestId("step-model")).toHaveTextContent("✓");
-    expect(screen.getByTestId("step-model")).toHaveTextContent("no model");
-    expect(screen.getByTestId("step-task")).toHaveTextContent("✓");
+    await userEvent.click(screen.getByTestId("step-dataset"));
+    expect(screen.getByTestId("step-queue")).toHaveTextContent("✓2 · QueueLabelled by a model, disputed first");
   });
 
   it("marks nothing while everything is locked", async () => {
-    setup({ model: "y.pt", task: "all" });
+    setup();
     await screen.findByText("people-v3");
-    for (const step of ["dataset", "model", "task"]) {
-      expect(screen.getByTestId(`step-${step}`)).not.toHaveTextContent("✓");
-    }
+    for (const step of ["dataset", "queue"]) expect(screen.getByTestId(`step-${step}`)).not.toHaveTextContent("✓");
   });
 
-  it("enables Start only with a ready dataset and a task", async () => {
-    const { unmount } = setup({ dataset: "people-v3" });
-    await screen.findByText("people-v3 · 4 B");
-    expect(await button(/start reviewing/i)).toBeDisabled();
-    unmount();
-    setup({ dataset: "people-v3", task: "all" });
-    await waitFor(async () => expect(await button(/start reviewing/i)).toBeEnabled());
+  it("counts again when a pass of a model has ended", async () => {
+    const pass = { dataset: "people-v3", type: "oracle" as const, total: 4 };
+    jobs(pass);
+    setup({ dataset: "people-v3", queue: { task: "all", order: "disputed" } });
+    expect(await button(/disputed first searching, 0%/i)).toBeInTheDocument();
+    vi.mocked(api.stats).mockResolvedValue({ total: 10, done: 2, leased: 0, todo: 8, unsure: 0, disputed: 3 });
+    jobs({ ...pass, status: "done", result: { flagged: 3 } });
+    expect(await screen.findByRole("button", { name: /disputed first 3 left/i }, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByText("Last run: 3 disputed images found")).toBeInTheDocument();
   });
 });
 
@@ -116,7 +109,7 @@ describe("SetupView: loading the lists", () => {
   });
 
   it("opens step 1 and says why when the last dataset is gone", async () => {
-    setup({ dataset: "old-v1", task: "all" });
+    setup({ dataset: "old-v1" });
     expect(await screen.findByText(/old-v1 is no longer on the server/i)).toBeInTheDocument();
     expect(await button("people-v3")).toBeInTheDocument();
     expect(await button(/start reviewing/i)).toBeDisabled();
@@ -126,56 +119,6 @@ describe("SetupView: loading the lists", () => {
     setup({ dataset: "hands-v1" });
     expect(await screen.findByText("hands-v1 cannot be opened: not downloaded.")).toBeInTheDocument();
     expect(screen.queryByText(/hands-v1 ·/)).toBeNull();
-  });
-});
-
-describe("SetupView: model", () => {
-  async function openModels(props = {}) {
-    setup({ dataset: "people-v3", ...props });
-    await screen.findByText("people-v3 · 4 B");
-    await userEvent.click(screen.getByTestId("step-model"));
-  }
-
-  it("goes on with or without a model", async () => {
-    const onModel = vi.fn();
-    await openModels({ onModel });
-    await userEvent.click(await button("y.pt"));
-    expect(onModel).toHaveBeenLastCalledWith("y.pt");
-    expect(screen.getByTestId("step-task")).toHaveAttribute("aria-expanded", "true");
-    await userEvent.click(screen.getByTestId("step-model"));
-    await userEvent.click(await button(/without a model/i));
-    expect(onModel).toHaveBeenLastCalledWith("");
-    expect(screen.getByTestId("step-task")).toHaveAttribute("aria-expanded", "true");
-  });
-
-  it("shows the chosen one", async () => {
-    await openModels({ model: "y.pt" });
-    expect(await button("y.pt")).toHaveAttribute("aria-pressed", "true");
-  });
-
-  it("clears a model that is gone, and says so", async () => {
-    const onModel = vi.fn();
-    const { rerender } = setup({ dataset: "people-v3", model: "gone.pt", onModel });
-    await waitFor(() => expect(onModel).toHaveBeenCalledWith(null));
-    rerender(<SetupView user={user} dataset="people-v3" model={null} task={null}
-      onDataset={vi.fn()} onModel={onModel} onTask={vi.fn()} onStart={vi.fn()} onTools={vi.fn()}
-      onDedup={vi.fn()} onSwitchUser={vi.fn()} />);
-    expect(await screen.findByText(/gone\.pt is no longer on the server/i)).toBeInTheDocument();
-  });
-
-  it("keeps the model when the list could not be loaded", async () => {
-    vi.spyOn(api, "listModels").mockRejectedValue(new ApiError("/api/models", 500, ""));
-    const onModel = vi.fn();
-    await openModels({ model: "y.pt", onModel });
-    expect(await screen.findByText(/could not load the models/i)).toBeInTheDocument();
-    expect(await button("Retry")).toBeInTheDocument();
-    expect(onModel).not.toHaveBeenCalled();
-  });
-
-  it("says when there are no models", async () => {
-    vi.spyOn(api, "listModels").mockResolvedValue([]);
-    await openModels();
-    expect(await screen.findByText(/no \.pt files/i)).toBeInTheDocument();
   });
 });
 

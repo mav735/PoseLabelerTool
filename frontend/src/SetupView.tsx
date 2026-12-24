@@ -1,65 +1,49 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { explain, listDatasets, listModels } from "./api";
+import { explain, listDatasets } from "./api";
 import { DatasetStep, notReady } from "./DatasetStep";
 import { human } from "./format";
 import { useJobs, useSlow } from "./hooks";
-import { ModelStep, type Model } from "./ModelStep";
 import { Problem } from "./Problem";
-import { TaskStep, taskLabel } from "./TaskStep";
-import type { DatasetInfo, Task } from "./types";
+import { queueLabel, QueueStep } from "./QueueStep";
+import type { DatasetInfo, Queue } from "./types";
 
-type Step = 1 | 2 | 3;
+type Step = 1 | 2;
 
-export function SetupView({ user, dataset, model, task, starting = false, message = "",
-                            onDataset, onModel, onTask, onStart, onTools, onDedup, onSwitchUser }: {
+export function SetupView({ user, dataset, model, queue, starting = false, message = "",
+                            onDataset, onModel, onQueue, onStart, onGallery, onTools, onDedup, onQuality, onSwitchUser }: {
   user: { user_id: number; username: string };
-  /** `model`: null until chosen, "" for a deliberate "no model". */
-  dataset: string; model: string | null; task: Task | null;
+  dataset: string; model: string | null; queue: Queue;
   /** Waiting for the first image. */
   starting?: boolean; message?: string;
-  onDataset: (d: string) => void; onModel: (m: string | null) => void;
-  onTask: (t: Task) => void; onStart: () => void;
-  onTools: () => void; onDedup: () => void; onSwitchUser: () => void;
+  onDataset: (d: string) => void; onModel: (m: string) => void;
+  onQueue: (q: Queue) => void; onStart: () => void;
+  onGallery: () => void; onTools: () => void; onDedup: () => void; onQuality: () => void; onSwitchUser: () => void;
 }) {
-  const [open, setOpen] = useState<Step>(dataset ? 3 : 1);
+  const [open, setOpen] = useState<Step>(dataset ? 2 : 1);
   const [rows, setRows] = useState<DatasetInfo[] | null>(null);
   const [rowsError, setRowsError] = useState("");
-  const [models, setModels] = useState<Model[] | null>(null);
-  const [modelsError, setModelsError] = useState("");
-  const [lostModel, setLostModel] = useState("");
   const slow = useSlow(starting);
-  const saved = useRef({ dataset, model });
-  saved.current = { dataset, model };
+  const saved = useRef(dataset);
+  saved.current = dataset;
 
   const loadRows = useCallback(async () => {
     try {
       const got = await listDatasets();
       setRows(got);
       setRowsError("");
-      if (!got.some((r) => r.name === saved.current.dataset && r.ready)) setOpen(1);
+      if (!got.some((r) => r.name === saved.current && r.ready)) setOpen(1);
     } catch (e) {
       setRowsError(`Could not load the datasets: ${explain(e)}`);
     }
   }, []);
 
-  const loadModels = useCallback(async () => {
-    setModelsError("");
-    try {
-      const got = await listModels();
-      setModels(got);
-      const m = saved.current.model;
-      if (m && !got.some((x) => x.path === m)) { setLostModel(m); onModel(null); }
-    } catch (e) {
-      setModelsError(`Could not load the models: ${explain(e)}`);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => { void loadRows(); void loadModels(); }, [loadRows, loadModels]);
+  useEffect(() => { void loadRows(); }, [loadRows]);
 
   // What a resolve did, which nothing else on the screen would tell.
   const [report, setReport] = useState({ name: "", text: "" });
-  const { jobs, stale, refresh: refreshJobs } = useJobs((j) => {
+  const [passes, setPasses] = useState(0);
+  const jobs = useJobs((j) => {
+    if (j.type === "oracle") setPasses((n) => n + 1);
     if (j.type === "resolve") setReport({ name: j.dataset, text: j.status === "done" ? j.message ?? "" : "" });
     void loadRows();
   });
@@ -97,26 +81,19 @@ export function SetupView({ user, dataset, model, task, starting = false, messag
         {header(1, "Dataset", ready && current ? `${dataset} · ${human(current.size_bytes)}` : dataset, ready, false)}
         {shown === 1 && (
           <DatasetStep dataset={dataset} rows={rows} error={rowsError} note={note}
-            jobs={jobs} stale={stale} report={report} onRetry={() => { setRowsError(""); void loadRows(); }}
-            onChanged={async () => { await Promise.all([loadRows(), refreshJobs()]); }}
+            jobs={jobs.jobs} stale={jobs.stale} report={report} onRetry={() => { setRowsError(""); void loadRows(); }}
+            onChanged={async () => { await Promise.all([loadRows(), jobs.refresh()]); }}
             onDataset={(d) => { onDataset(d); setOpen(2); }} />
         )}
 
-        {header(2, "Model", !ready ? "" : model === null ? "optional" : model || "no model",
-                ready && model !== null, !ready)}
-        {lostModel && model === null && (
-          <p className="info" role="status">{lostModel} is no longer on the server, so no model is chosen.</p>
-        )}
+        {header(2, "Queue", ready ? queueLabel(queue) : "", ready, !ready)}
         {shown === 2 && ready && (
-          <ModelStep model={model} models={models} error={modelsError} onRetry={() => void loadModels()}
-            onModel={(m) => { onModel(m); setOpen(3); }} />
+          <QueueStep key={dataset} dataset={dataset} queue={queue} onQueue={onQueue} model={model} onModel={onModel}
+            jobs={jobs} passes={passes} disabled={starting} />
         )}
+        {shown === 2 && rows === null && <p className="muted step-body" role="status">Checking {dataset}…</p>}
 
-        {header(3, "Task", ready && task ? taskLabel(task) : "", ready && task !== null, !ready)}
-        {shown === 3 && ready && <TaskStep dataset={dataset} task={task} disabled={starting} onTask={onTask} />}
-        {shown === 3 && rows === null && <p className="muted step-body" role="status">Checking {dataset}…</p>}
-
-        <button className="primary" disabled={!ready || task === null || starting} onClick={onStart}>
+        <button className="primary" disabled={!ready || starting} onClick={onStart}>
           {starting ? "Starting…" : "Start reviewing"}
         </button>
         {slow && (
@@ -127,11 +104,13 @@ export function SetupView({ user, dataset, model, task, starting = false, messag
         {message && <Problem text={message} />}
 
         <div className="setup-foot">
+          <button className="btn" disabled={!ready || starting} onClick={onGallery}>Gallery</button>
           <button className="btn" disabled={!ready || starting} onClick={onTools}>Tools</button>
           <button className="btn" disabled={!ready || starting} onClick={onDedup}>Dedup</button>
+          <button className="btn" disabled={!ready || starting} onClick={onQuality}>Quality</button>
           <p className="muted">
-            {ready ? "Tools: find bad labels and duplicates, restore deleted images. Dedup: go through the duplicates."
-              : "Choose a dataset to use Tools and Dedup."}
+            {ready ? "Gallery: every image with its labels. Tools: find duplicates, restore deleted images. Dedup: go through the duplicates. Quality: who has done what."
+              : "Choose a dataset to use the Gallery, Tools, Dedup and Quality."}
           </p>
         </div>
       </div>
