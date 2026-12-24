@@ -8,11 +8,16 @@ const REVIEW: Row[] = [
   ["C", "Clear: nobody to label here, erase all labels"],
   ["D", "Drop: unusable image, move it to the trash"],
   ["E", "Edit points and boxes"],
+  ["Q", "Not sure: leave the image to the others, with a question"],
   ["U / Ctrl+Z", "Undo the last action and reopen its image"],
-  ["V / ← →", "View: labels, prediction, both, image only"],
+  ["V / ← →", "View: suggestions, labels, picture"],
+  ["Esc", "Back to the gallery, if the image was opened there"],
 ];
 const BOTH: Row[] = [
   ["Tab / Shift+Tab", "Next, previous person"],
+  ["P", "Take what the model suggests for this person, or for the next one"],
+  ["Shift+P", "Take everything the model suggests"],
+  ["Hold M", "Only what the model sees"],
   ["Z", "Zoom in on the person (or double-click a card)"],
   ["0", "Full picture"],
   ["H", "Point names"],
@@ -32,7 +37,7 @@ const EDITOR: Row[] = [
   ["N", "New person, point by point"],
   ["S / Backspace", "While adding: skip a point, go one back"],
   ["X", "Delete the person"],
-  ["P", "Use the prediction for this person"],
+  ["V", "Suggestions on, off"],
   ["F", "Swap left and right"],
   ["B", "Fit the box to the points"],
 ];
@@ -73,7 +78,17 @@ export function HelpSheet({ onClose }: { onClose: () => void }) {
               <p><span className="side-left">Blue</span> is the person's own left, <span className="side-right">orange</span> their right.</p>
             </section>
           </div>
-          <Keys title="Editor" rows={EDITOR} />
+          <div>
+            <Keys title="Editor" rows={EDITOR} />
+            <section>
+              <h3>Suggestions</h3>
+              <dl className="help-vis">
+                <div><dt><i className="diamond" /></dt><dd>The model has this point here: click to take it</dd></div>
+                <div><dt><i className="dashes" /></dt><dd>Only the model sees this person: click a point to add them</dd></div>
+              </dl>
+              <p>Nothing is saved before Enter. Ctrl+Z takes a suggestion back.</p>
+            </section>
+          </div>
         </div>
       </div>
     </div>

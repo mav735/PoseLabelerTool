@@ -66,6 +66,7 @@ async def test_pred_runs_then_caches(client):
         await c.post("/api/scan", params={"dataset": DATASET})
         r1 = (await c.get(f"/api/pred/100?dataset={DATASET}&model=best.pt")).json()
         assert len(r1) == 1 and r1[0]["kpts"][0] == [1.0, 2.0, 2]
+        assert (r1[0]["box"], r1[0]["conf"]) == ([0.0, 0.0, 5.0, 5.0], 0.9)
         r2 = (await c.get(f"/api/pred/100?dataset={DATASET}&model=best.pt")).json()
         assert r2 == r1
         assert calls["n"] == 1   # second call served from cache
@@ -134,6 +135,17 @@ async def test_a_replaced_model_file_is_not_served_from_the_cache(client):
         await c.post("/api/scan", params={"dataset": DATASET})
         await _pred(c)
         (datasets_root.parent / "models" / "best.pt").write_bytes(b"retrained")
+        assert (await _pred(c)).status_code == 200
+        assert calls["n"] == 2
+
+
+@pytest.mark.anyio
+async def test_a_replaced_picture_is_looked_at_again(client):
+    c, calls, datasets_root = client
+    async with c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        await _pred(c)
+        PILImage.new("RGB", (320, 200)).save(datasets_root / DATASET / "images" / "100.jpg")
         assert (await _pred(c)).status_code == 200
         assert calls["n"] == 2
 

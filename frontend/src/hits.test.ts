@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { handleAt, hitInstance, iou, nearestKpt, pick, pointInBox } from "./hits";
+import { dotRadius, handleAt, hitInstance, iou, nearestKpt, pick, pointInBox } from "./hits";
 import type { Box, EInstance } from "./editor";
 
 const blank = () => Array.from({ length: 15 }, () => ({ x: 0, y: 0, v: 0 }));
@@ -55,6 +55,46 @@ describe("hits", () => {
     expect(pick(people, 1, 102, 200, 1)).toMatchObject({ kind: "point", k: 0 }); // on the dot
     expect(pick(people, 1, 97, 203, 1)).toMatchObject({ kind: "side" });
     expect(pick(people, 1, 111, 200, 1)).toMatchObject({ kind: "point", k: 0 });
+  });
+
+  it("leaves out absent points where they are not drawn", () => {
+    const people = [person(1, [0, 0, 400, 400], [[200, 200, 0]])];
+    expect(nearestKpt(people, 201, 200, 1, false)).toBeNull();
+  });
+
+  it("dots shrink with the person", () => {
+    expect(dotRadius([0, 0, 50, 100], 1)).toBe(2);
+    expect(dotRadius([0, 0, 50, 180], 1)).toBe(3);
+    expect(dotRadius([0, 0, 50, 180], 10)).toBe(4.5);
+  });
+
+  describe("pick, where the model has a point too", () => {
+    const people = [person(1, [100, 100, 200, 300], [[150, 200, 2], [150, 260, 0]])];
+    const at = (x: number, y: number, marks: [number, number][], sel: number | null = null, absent = true) =>
+      pick(people, sel, x, y, 1, marks.map(([mx, my], k) => ({ id: -1, k, x: mx, y: my })), absent);
+
+    it("takes the mark on it, and nothing a little further", () => {
+      expect(at(303, 400, [[300, 400]])).toEqual({ kind: "mark", id: -1, k: 0 });
+      expect(at(310, 400, [[300, 400]])).toBeNull();
+    });
+
+    it("the nearer one wins, the labelled dot always on its own dot", () => {
+      const near: [number, number][] = [[157, 200]];
+      expect(at(155, 200, near)).toMatchObject({ kind: "mark" });
+      expect(at(152, 200, near)).toMatchObject({ kind: "point", k: 0 });
+      expect(at(151, 200, [[152, 200]])).toMatchObject({ kind: "point", k: 0 });
+      expect(at(142, 200, near)).toMatchObject({ kind: "point", k: 0 });
+    });
+
+    it("the grey dot of an absent point does not hide what the model has there", () => {
+      expect(at(152, 260, [[152, 260]])).toMatchObject({ kind: "mark" });
+      expect(at(148, 260, [[153, 260]], null, false)).toMatchObject({ kind: "mark" });
+    });
+
+    it("a mark on the box side is still a mark, next to it the side is a side", () => {
+      expect(at(200, 150, [[203, 150]], 1)).toMatchObject({ kind: "mark" });
+      expect(at(200, 156, [[203, 150]], 1)).toMatchObject({ kind: "side" });
+    });
   });
 
   it("iou", () => {

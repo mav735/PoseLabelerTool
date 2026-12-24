@@ -1,3 +1,5 @@
+import type { Action } from "./types";
+
 export const NUM_KPTS = 15;
 export const KPT_NAMES = ["hd","ch","pl","ls","rs","lh","rh","lw","rw","lf","rf","le","re","lk","rk"];
 export const KPT_FULL_NAMES = [
@@ -19,5 +21,9 @@ export const SIDE_COLORS: Record<Side, string> = {
   left: "rgb(77,171,255)", right: "rgb(255,159,51)", mid: "rgb(238,242,246)",
 };
 export const ABSENT_COLOR = "rgb(128,128,128)";
+/** What was decided, for a decision that is made. */
+export const DECISIONS: Record<Action, string> = {
+  keep: "Kept", clear: "Cleared", edit: "Edited", replace: "Replaced", drop: "Dropped", unsure: "Not sure",
+};
 /** By the visibility value in the label file. */
 export const VIS_NAMES = ["absent", "occluded", "visible"];

@@ -1,6 +1,6 @@
 import datetime
 import pytest
-from app.leasing import acquire, task_stats
+from app.leasing import acquire, acquire_ahead, task_stats
 from app.models import Image, Lease, User
 
 
@@ -71,3 +71,30 @@ def test_task_stats_ignores_leases_in_other_datasets(db_session):
     stats_a = task_stats(db_session, "a", "all")
     assert stats_a["leased"] == 1
     assert stats_a["todo"] == 0
+
+
+def test_task_stats_count_every_image_once(db_session):
+    """Questions are apart from the rest, reviewed or not; an image that is only
+    held ahead is still to do."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db_session.add(User(id=1, username="u"))
+    db_session.flush()
+    asked = {"question": "", "asked_by": 1, "asked_at": now}
+    db_session.add_all([
+        Image(dataset="ds", stem="100", in_bad_labels=True),
+        Image(dataset="ds", stem="200", in_bad_labels=True),
+        Image(dataset="ds", stem="300", in_bad_labels=True, approved=True),
+        Image(dataset="ds", stem="400", in_bad_labels=True, **asked),
+        Image(dataset="ds", stem="500", approved=True, **asked),
+        Image(dataset="ds", stem="600", deleted=True, **asked),
+        Image(dataset="ds", stem="700"), Image(dataset="ds", stem="800")])
+    db_session.commit()
+    assert acquire(db_session, "ds", "all", 1, now, 180) == "100"
+    assert acquire_ahead(db_session, "ds", "all", 1, now, 180) == "200"
+    assert acquire(db_session, "ds", "unsure", 1, now, 180) == "400"
+    assert task_stats(db_session, "ds", "all") == {
+        "total": 7, "done": 1, "leased": 1, "todo": 3, "unsure": 2, "disputed": 1}
+    assert task_stats(db_session, "ds", "unsure") == {
+        "total": 2, "done": 0, "leased": 1, "todo": 1, "unsure": 2, "disputed": 0}
+    assert task_stats(db_session, "ds", "model") == dict.fromkeys(
+        ("total", "done", "leased", "todo", "unsure", "disputed"), 0)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ago, duration, human, parseNumber, parseRepo, plural } from "./format";
+import { ago, duration, human, parseNumber, parseRepo, plural, share } from "./format";
 
 describe("human", () => {
   it("scales bytes", () => expect([human(0), human(4), human(1536)]).toEqual(["—", "4 B", "1.5 KB"]));
@@ -21,6 +21,11 @@ describe("plural", () => {
   it("agrees with the number", () =>
     expect([plural(1, "pair"), plural(1204, "pair"), plural(2, "person", "people")])
       .toEqual(["1 pair", "1,204 pairs", "2 people"]));
+});
+
+describe("share", () => {
+  it.each([[9, 50, "18%"], [0, 50, "0%"], [50, 50, "100%"], [1, 400, "<1%"], [399, 400, ">99%"], [0, 0, "–"]])(
+    "%i of %i is %s", (n, of, text) => expect(share(n, of)).toBe(text));
 });
 
 describe("parseNumber", () => {

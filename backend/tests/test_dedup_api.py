@@ -326,6 +326,19 @@ async def test_an_image_open_in_review_is_not_deleted(client, holder, sentence):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("holder", [1, 2])
+async def test_an_image_that_is_only_held_ahead_can_be_deleted(client, holder):
+    c, ds = client
+    async with c:
+        pair = await _next(c)
+        now, minutes = datetime.datetime.now(datetime.timezone.utc), datetime.timedelta(minutes=3)
+        _db(lambda s: s.add(Lease(dataset=DATASET, stem="200", task="all", user_id=holder,
+                                  ahead=True, expires_at=now + minutes)))
+        assert (await _resolve(c, pair["id"], "delete")).json() == {"ok": True, "deleted": "200"}
+        assert _db(lambda s: s.query(Lease).one()).released_at is not None
+
+
+@pytest.mark.anyio
 async def test_a_delete_waits_for_a_submit_in_progress(client):
     c, ds = client
     async with c:

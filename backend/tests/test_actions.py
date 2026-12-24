@@ -6,10 +6,10 @@ from sqlalchemy.exc import IntegrityError
 from app import fswriter
 from app.dataset import scan
 from app.labels import parse_rows
-from app.leasing import acquire, sweep_expired
+from app.leasing import OPEN, acquire, acquire_ahead, heartbeat, sweep_expired
 from app.models import Image, Lease, User, Review
 from app.actions import (NothingToUndo, Refused, UnknownImage, apply_action,
-                         instances_to_text, restore_image, undo_last)
+                         instances_to_text, open_image, restore_image, undo_last)
 
 NOW = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
@@ -286,6 +286,10 @@ def _two(session, root, labels=("100", "200")):
     scan(session, "a", root)
 
 
+def _act(session, root, action, instances=None, user=1, stem="100", task="all", comment=""):
+    apply_action(session, "a", root, stem, task, user, action, instances, NOW, comment)
+
+
 def _undo(session, root, user=1, lease_id=None):
     return undo_last(session, "a", root, "all", user, lease_id, NOW, 180)
 
@@ -375,7 +379,7 @@ def test_a_failure_halfway_puts_the_files_back(db_session, tmp_path, monkeypatch
 # --- undo ------------------------------------------------------------------
 
 _ROW = ("approved", "deleted", "has_label", "in_bad_labels", "in_model_labeled",
-        "flag_score", "flag_reason", "shard")
+        "flag_score", "flag_reason", "shard", "question", "asked_by", "asked_at")
 
 
 def _row_of(session, stem="100"):
@@ -384,13 +388,17 @@ def _row_of(session, stem="100"):
     return {c: getattr(img, c) for c in _ROW}
 
 
-@pytest.mark.parametrize("action", ["keep", "drop", "clear", "edit", "replace"])
-def test_undo_restores_the_previous_state_exactly(db_session, tmp_path, action):
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("action", ["keep", "drop", "clear", "edit", "replace", "unsure"])
+def test_undo_restores_the_previous_state_exactly(db_session, tmp_path, action, asked):
     _two(db_session, tmp_path)
+    if asked:
+        _act(db_session, tmp_path, "unsure", user=2, comment="a scarecrow?")
     files, row = _files(tmp_path), _row_of(db_session)
-    apply_action(db_session, "a", tmp_path, "100", "all", 1, action,
-                 [{"kpts": [[50.0, 60.0, 2]] * 15}], now=NOW)
-    assert _files(tmp_path) != files
+    _act(db_session, tmp_path, action, [{"kpts": [[50.0, 60.0, 2]] * 15}],
+         task="unsure" if asked else "all")
+    assert (_files(tmp_path) == files) == (action == "unsure")
+    assert _row_of(db_session) != row
     img, lease_id, undone = _undo(db_session, tmp_path)
     assert (img.stem, undone) == ("100", action)
     assert {k: v for k, v in _files(tmp_path).items() if v} == files      # but for an empty list
@@ -515,3 +523,259 @@ def test_restore_never_overwrites(db_session, tmp_path):
     with pytest.raises(Refused, match="labels/100.txt is in the way"):
         restore_image(db_session, "a", tmp_path, "100")
     assert _files(tmp_path) == before
+
+
+# --- not sure --------------------------------------------------------------
+
+def _question(session, stem="100"):
+    row = _row_of(session, stem)
+    return row["question"], row["asked_by"], row["asked_at"]
+
+
+def test_unsure_only_leaves_a_question(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    files, row = _files(tmp_path), _row_of(db_session)
+    calls = []
+    fswriter.set_change_sink(lambda *call: calls.append(call))
+    try:
+        _act(db_session, tmp_path, "unsure", comment="a scarecrow?")
+    finally:
+        fswriter.set_change_sink(None)
+    assert (_files(tmp_path), calls) == (files, [])
+    assert _row_of(db_session) == {**row, "question": "a scarecrow?", "asked_by": 1, "asked_at": NOW}
+    review = db_session.query(Review).one()
+    assert (review.action, review.comment) == ("unsure", "a scarecrow?")
+    scan(db_session, "a", tmp_path)
+    assert _question(db_session) == ("a scarecrow?", 1, NOW)
+
+
+@pytest.mark.parametrize("action", ["keep", "clear", "edit", "drop"])
+def test_a_decision_settles_the_question(db_session, tmp_path, action):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "unsure")
+    assert _question(db_session) == ("", 1, NOW)                      # without words
+    _act(db_session, tmp_path, action, [], user=2, task="unsure", comment="not a question")
+    assert _question(db_session) == (None, None, None)
+    assert db_session.query(Review).filter_by(user_id=2).one().comment is None
+
+
+def test_a_later_question_replaces_the_first_and_undo_brings_it_back(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "unsure", comment="first")
+    _act(db_session, tmp_path, "unsure", user=2, task="unsure", comment="second")
+    assert _question(db_session) == ("second", 2, NOW)
+    with pytest.raises(Refused, match="boris has changed this image since"):
+        _undo(db_session, tmp_path)
+    db_session.rollback()
+    _undo(db_session, tmp_path, user=2)
+    assert _question(db_session) == ("first", 1, NOW)
+
+
+def test_a_question_about_a_reviewed_image_leaves_it_reviewed(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "keep")
+    files = _files(tmp_path)
+    open_image(db_session, "a", tmp_path, "100", 2, NOW, 180)
+    _act(db_session, tmp_path, "unsure", user=2, task=OPEN)
+    assert _row_of(db_session)["approved"] is True and _files(tmp_path) == files
+    assert acquire(db_session, "a", "unsure", 1, NOW, 180) == "100"
+    _act(db_session, tmp_path, "keep", task="unsure")
+    assert _row_of(db_session)["approved"] is True and _files(tmp_path) == files
+    assert _question(db_session) == (None, None, None)
+
+
+def test_restore_brings_the_question_back(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "unsure", comment="a scarecrow?")
+    row = _row_of(db_session)
+    _act(db_session, tmp_path, "drop", user=2, task="unsure")
+    assert restore_image(db_session, "a", tmp_path, "100") is True
+    assert _row_of(db_session) == row
+
+
+def test_undo_of_an_action_from_before_there_were_questions(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    row = _row_of(db_session)
+    _act(db_session, tmp_path, "clear")
+    review = db_session.query(Review).one()
+    review.before = {k: v for k, v in review.before.items() if "ask" not in k and k != "question"}
+    db_session.commit()
+    _undo(db_session, tmp_path)
+    assert _row_of(db_session) == row
+
+
+def test_the_same_question_is_not_asked_twice(db_session, tmp_path):
+    # The answer to the first request got lost, and the browser tries again.
+    _two(db_session, tmp_path)
+    acquire(db_session, "a", "all", 1, NOW, 180)
+    _act(db_session, tmp_path, "unsure")
+    with pytest.raises(Refused):
+        _act(db_session, tmp_path, "unsure")
+
+
+def test_a_lapsed_submit_does_not_answer_a_question_it_never_saw(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    acquire(db_session, "a", "all", 1, NOW, 180)
+    later = NOW + datetime.timedelta(seconds=500)
+    acquire(db_session, "a", "all", 2, later, 180)          # 200
+    open_image(db_session, "a", tmp_path, "100", 2, later, 180)
+    _act(db_session, tmp_path, "unsure", user=2, comment="a scarecrow?")
+    with pytest.raises(Refused, match="no longer have this image open"):
+        apply_action(db_session, "a", tmp_path, "100", "all", 1, "keep", now=later)
+    db_session.rollback()
+    assert _question(db_session)[0] == "a scarecrow?"
+
+
+# --- one particular image --------------------------------------------------
+
+def _open(session, root, user=1, stem="100", now=NOW):
+    return open_image(session, "a", root, stem, user, now, 180)
+
+
+def _live(session):
+    """{stem: (user, task, ahead)} of the leases that are not over."""
+    session.expire_all()
+    return {x.stem: (x.user_id, x.task, x.ahead) for x in
+            session.query(Lease).filter(Lease.released_at.is_(None))}
+
+
+@pytest.mark.parametrize("action", ["keep", "drop", "clear", "edit"])
+def test_a_reviewed_image_can_be_opened_changed_and_put_back(db_session, tmp_path, action):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "keep")
+    files, row = _files(tmp_path), _row_of(db_session)
+    img, _lease_id = _open(db_session, tmp_path, user=2)
+    assert img.approved and _live(db_session) == {"100": (2, OPEN, False)}
+    _act(db_session, tmp_path, action, [], user=2, task=OPEN)
+    assert _live(db_session) == {}
+    undo_last(db_session, "a", tmp_path, OPEN, 2, None, NOW, 180)
+    assert (_files(tmp_path), _row_of(db_session)) == (files, row)
+    assert _live(db_session) == {"100": (2, OPEN, False)}
+    db_session.query(Lease).delete()
+    db_session.commit()
+    _undo(db_session, tmp_path)                                       # and the one before that
+    assert _row_of(db_session)["approved"] is False
+
+
+def test_opening_an_image_takes_it_from_whoever_has_it_ahead(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    acquire(db_session, "a", "all", 1, NOW, 180)
+    acquire_ahead(db_session, "a", "all", 1, NOW, 180)
+    _open(db_session, tmp_path, user=2, stem="200")
+    assert _live(db_session) == {"100": (1, "all", False), "200": (2, OPEN, False)}
+    assert acquire(db_session, "a", "all", 1, NOW, 180) is None
+
+
+def test_opening_ones_own_images(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    acquire(db_session, "a", "all", 1, NOW, 180)
+    acquire_ahead(db_session, "a", "all", 1, NOW, 180)
+    _open(db_session, tmp_path)
+    _open(db_session, tmp_path, stem="200")
+    assert _live(db_session) == {"100": (1, OPEN, False), "200": (1, OPEN, False)}
+
+
+def test_open_is_refused(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    acquire(db_session, "a", "all", 1, NOW, 180)
+    with pytest.raises(Refused, match="anna is working on this image now"):
+        _open(db_session, tmp_path, user=2)
+    db_session.rollback()
+    _act(db_session, tmp_path, "drop")
+    with pytest.raises(Refused, match="dropped"):
+        _open(db_session, tmp_path, user=2)
+    db_session.rollback()
+    (tmp_path / "images" / "200.jpg").unlink()
+    with pytest.raises(Refused, match="gone"):
+        _open(db_session, tmp_path, user=2, stem="200")
+    with pytest.raises(UnknownImage):
+        _open(db_session, tmp_path, stem="999")
+
+
+@pytest.mark.parametrize("meanwhile", [None, "edit", "undone"])
+def test_an_opened_image_after_the_lease_lapsed(db_session, tmp_path, meanwhile):
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "clear")
+    _open(db_session, tmp_path)
+    later = NOW + datetime.timedelta(seconds=500)
+    if meanwhile:
+        _open(db_session, tmp_path, user=2, now=later)
+        _act(db_session, tmp_path, "edit", [{"kpts": [[50.0, 60.0, 2]] * 15}], user=2, task=OPEN)
+        if meanwhile == "undone":
+            undo_last(db_session, "a", tmp_path, OPEN, 2, None, later, 180)
+            db_session.query(Lease).filter_by(user_id=2).update({"released_at": later})
+            db_session.commit()
+    files = _files(tmp_path)
+
+    def submit():
+        apply_action(db_session, "a", tmp_path, "100", OPEN, 1, "drop", now=later)
+
+    if meanwhile is None:
+        submit()
+        assert _row_of(db_session)["deleted"] is True
+    else:
+        with pytest.raises(Refused, match="no longer have this image open"):
+            submit()
+        assert _files(tmp_path) == files
+
+
+def test_a_submit_outside_a_queue_needs_the_image_to_be_open(db_session, tmp_path):
+    _two(db_session, tmp_path)
+    before = _files(tmp_path)
+    acquire_ahead(db_session, "a", "all", 1, NOW, 180)      # which they have not seen
+    sweep_expired(db_session, NOW + datetime.timedelta(seconds=500))
+    with pytest.raises(Refused, match="open it again"):
+        _act(db_session, tmp_path, "clear", task=OPEN)
+    db_session.rollback()
+    _open(db_session, tmp_path)
+    _act(db_session, tmp_path, "keep", task=OPEN)
+    with pytest.raises(Refused, match="open it again"):               # from a second tab
+        _act(db_session, tmp_path, "clear", task=OPEN)
+    assert _files(tmp_path) == {**before, "reviewed_keep.txt": b"100\n"}
+
+
+# --- images taken ahead ----------------------------------------------------
+
+@pytest.mark.parametrize("action", ["keep", "drop", "clear", "unsure"])
+def test_an_action_takes_an_image_that_is_only_held_ahead(db_session, tmp_path, action):
+    _two(db_session, tmp_path)
+    assert acquire_ahead(db_session, "a", "all", 1, NOW, 180) == "100"
+    _act(db_session, tmp_path, action, user=2)
+    assert _live(db_session) == {}
+    assert acquire(db_session, "a", "all", 1, NOW, 180) == "200"
+
+
+def test_a_refused_or_failed_action_leaves_the_image_ahead(db_session, tmp_path, monkeypatch):
+    _two(db_session, tmp_path)
+    acquire_ahead(db_session, "a", "all", 1, NOW, 180)
+
+    def full_disk(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(fswriter, "append_keep", full_disk)
+    with pytest.raises(OSError):
+        _act(db_session, tmp_path, "clear", user=2)
+    db_session.rollback()
+    assert _live(db_session) == {"100": (1, "all", True)}
+
+
+@pytest.mark.parametrize("user", [1, 2])
+def test_undo_takes_an_image_that_is_only_held_ahead(db_session, tmp_path, user):
+    # An image with a question goes straight into the queue of questions.
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "unsure")
+    assert acquire_ahead(db_session, "a", "unsure", user, NOW, 180) == "100"
+    _img, lease_id, _action = _undo(db_session, tmp_path)
+    assert _live(db_session) == {"100": (1, "all", False)}
+    assert db_session.get(Lease, lease_id).released_at is None
+    assert _question(db_session) == (None, None, None)
+
+
+def test_undo_ends_the_lease_of_another_tab(db_session, tmp_path):
+    # That one shows the image as it was before.
+    _two(db_session, tmp_path)
+    _act(db_session, tmp_path, "clear")
+    stale = _open(db_session, tmp_path)[1]
+    fresh = _undo(db_session, tmp_path)[1]
+    assert heartbeat(db_session, stale, NOW, 180) is False
+    assert heartbeat(db_session, fresh, NOW, 180) is True

@@ -19,8 +19,8 @@ YOLO-pose labels — multi-user, on a LAN. Replaces the `review_bad.py` / `dedup
    docker compose up --build            # CPU
    docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build   # GPU
    ```
-4. Open `http://localhost:8080` (or your `APP_PORT`), enter a username, pick a model
-   and a task, and click Review.
+4. Open `http://localhost:8080` (or your `APP_PORT`), enter a username, pick a dataset
+   and a queue, and click Start reviewing.
 
 The backend auto-scans a dataset into the database the first time it is leased from. To
 re-scan after adding images, POST `/api/scan`.
@@ -128,26 +128,61 @@ It can run while people are labeling, and be started again if it was interrupted
   auto-detects the GPU.
 - CPU only: omit the GPU override and build the backend with the CPU torch index:
   `docker compose build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu`.
-  Inference still works (slower; the oracle over a large dataset takes a while).
+  Inference still works (slower; the search for disputed images in a large dataset takes a while).
 
-## Tasks & tools
+## Working on a dataset
 
-- **Review** bad / model / all — lease an image, keep / drop / clear / edit (canvas editor:
-  drag keypoints, click-to-place add, right-click visibility, drag a predicted instance
-  into Truth). PRED overlay (`v` to toggle) needs a model selected. "Bad" starts with the
-  labels the oracle found worst.
+Setup asks for a dataset and a queue: all images, only those labelled by a model
+(`model_labeled.txt`), or the ones somebody had a question about; by name, or disputed first.
+
+- **Review** — keep, clear, drop or edit one image after the other. An image is open for one
+  person at a time. After `lease_timeout` (180 s) without a sign of life it returns to the
+  queue; you can still save it as long as nobody else has taken or reviewed it.
+- **Next image** — while you work on one image, the next one is set aside for you, and its
+  picture and prediction are fetched. If somebody else needs that image, they get it, and you
+  get another one.
 - **Undo** takes back your last action, puts labels, flags and list files back as they were,
   and opens the image again. Repeating it goes further back. It is refused once somebody
   else has changed or opened the image.
-- **Leases** — an image is open for one person at a time. After `lease_timeout` (180 s)
-  without a sign of life it returns to the queue; you can still save it as long as nobody
-  else has taken or reviewed it.
-- **Tools** — run the oracle (flags bad labels into the "Review bad" task) and dedup
-  (finds near-duplicate frames) as background jobs with progress. One of each per dataset
-  at a time. Any job can be canceled, waiting or running.
-- **Dedup** — review near-duplicate pairs side by side; delete (soft, to the dataset's
-  `.trash/`) or keep. A pair somebody opened and left returns to the queue after the same
-  `lease_timeout`, and pairs already decided are not offered again.
+- **Not sure** (`q`) — leaves the image to others, with a comment if you like. Its labels stay as
+  they are, and it waits in the queue "Questions" until somebody decides.
+- **Disputed first** — a model goes through every image nobody has reviewed and compares its
+  poses with the labels. The images where it disagrees most come first; people it does not see
+  at all are at the very top, because such a label often sits on nothing. The result is also
+  written to `bad_labels.txt`.
+- **Gallery** — every image with its labels, by status, person, decision or name. Click one to
+  open it, also a reviewed one; a dropped one can be restored.
+- **Tools** and **Dedup** — find near-duplicate frames in a background job, then go through the
+  pairs side by side: delete one (soft, to the dataset's `.trash/`) or keep both. A pair
+  somebody opened and left returns after the same `lease_timeout`; pairs already decided are not
+  offered again. One job of a kind per dataset at a time, and any job can be canceled.
+
+## Suggestions
+
+Choose a model above the picture, at any time. The picture still shows one set of labels: the
+ones in the file. The model only shows what it would change, dashed and in magenta:
+
+- **A point it would move** — a line from the point to a diamond. It has to be off by more than
+  10% of the person's size; points the model is not sure of are left out.
+- **A different pose** (more than 5 points) — only a note in the list, if the model is at least
+  50% sure. Hold `m` to see the model's pose in place of the labels.
+- **Somebody who is not in the labels** — a pale dashed skeleton, if the model is at least 50%
+  sure.
+- **Somebody the model does not see** — only a note in the list.
+
+`p` takes the suggestion for one person, `Shift`+`p` all of them, a click on a diamond just that
+point. This opens the editor with the change made; nothing is saved before `Enter`. `k` keeps the
+labels as they are, whatever the model says. A point you have moved yourself is not argued with.
+
+## Second looks
+
+"Quality" can give a share of the reviewed images to a second person, as they were before the
+first decision. It is off by default. Tell the people who work on the dataset that this happens:
+the image looks like any other. The second answer never changes a file. If the two answers
+differ (somebody is missing in one of them, or a point is off by more than 10% of the person's
+size), the image waits in "Quality" for somebody to settle it: keep the first answer, take the
+second, or edit the image. The same screen shows which points people disagree on, and how much
+of whose work was corrected later.
 
 ## The box
 
@@ -170,11 +205,14 @@ Keys work in any keyboard layout, and a held key counts once. `?` shows this lis
 |---|---|
 | `k` / `c` / `d` | keep / clear (nobody to label) / drop (to the trash) |
 | `e` | edit |
+| `q` | not sure: leave it to others, with a comment |
 | `u` or `Ctrl+Z` | undo the last action and open its image again |
-| `v`, `←` `→` | view: labels, prediction, both, image only |
+| `v`, `←` `→` | view: suggestions, labels only, picture only |
 
 | Review and editor | |
 |---|---|
+| `p` / `Shift+P` | take the suggestion for one person / everything the model suggests |
+| hold `m` | the model's poses in place of the labels |
 | `Tab` / `Shift+Tab` | next / previous person |
 | `z` / `0` | zoom in on the person / full picture; wheel and drag work too |
 | `h` | point names |
@@ -183,12 +221,20 @@ Keys work in any keyboard layout, and a held key counts once. `?` shows this lis
 |---|---|
 | `Enter` / `Esc` | save and go on / end adding, then leave |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | undo / redo |
+| `v` | suggestions on or off |
 | drag, `Shift`+drag, `Space`+drag | move a point or a side of the box / the person / the picture |
 | right-click, or `1` `2` `3` | point is visible, occluded, absent |
 | `[` `]`, arrows | previous, next point; nudge it by 1 px, with `Shift` by 5 |
 | `n`, `s`, `Backspace` | new person point by point; skip a point; go one back |
-| `x` / `p` | delete the person / use the prediction for them |
+| `x` | delete the person |
 | `f` / `b` | swap left and right / fit the box to the points |
+
+| Disputes | |
+|---|---|
+| `1` / `2` | keep the first answer / take the second |
+| `e` | edit the image instead |
+| `→` / `←` | skip / back to the one skipped |
+| `u` | undo the last decision |
 
 | Duplicates | |
 |---|---|

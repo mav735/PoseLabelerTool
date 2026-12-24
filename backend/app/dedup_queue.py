@@ -6,9 +6,9 @@ no pair is given to two people and a new run of the job cannot slip in between.
 import datetime
 
 from sqlalchemy import and_, case, delete, func, or_, select, text, update
-from app import fswriter
+from app import checks, fswriter, leasing
 from app.dataset_paths import image_path
-from app.models import DedupPair, Image, Lease, User
+from app.models import DedupPair, Image, User
 
 # The action of a pair closed without a decision: one of its images is gone.
 GONE = "gone"
@@ -115,6 +115,7 @@ def resolve(session, ds_dir, pair: DedupPair, user_id: int, action: str,
     doomed = images.get({"delete": pair.dup_stem, "delete_keeper": pair.keeper_stem}.get(action))
     if doomed is not None:
         _refuse_if_open(session, doomed, user_id, now)
+        checks.void(session, doomed, now)
         doomed.deleted = True
     pair.status, pair.action = "done", action
     session.flush()
@@ -127,12 +128,10 @@ def resolve(session, ds_dir, pair: DedupPair, user_id: int, action: str,
 
 
 def _refuse_if_open(session, img: Image, user_id: int, now: datetime.datetime) -> None:
-    holder = session.scalar(select(User).join(Lease, Lease.user_id == User.id).where(
-        Lease.dataset == img.dataset, Lease.stem == img.stem,
-        Lease.released_at.is_(None), Lease.expires_at >= now))
-    if holder is not None:
-        raise PairConflict("you have this image open in review" if holder.id == user_id
-                           else f"{holder.username} is working on this image now")
+    lease = leasing.holder(session, img, now)
+    if lease is not None:
+        raise PairConflict("you have this image open in review" if lease.user_id == user_id else
+                           f"{session.get(User, lease.user_id).username} is working on this image now")
 
 
 def release(session, pair_id: int, user_id: int) -> bool:

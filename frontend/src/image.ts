@@ -1,28 +1,29 @@
-import { useEffect, useState } from "react";
+import { useFetched } from "./fetched";
 
 export type Picture =
   | { status: "loading" | "failed"; img: null }
   | { status: "ready"; img: HTMLImageElement };
 
-const LOADING: Picture = { status: "loading", img: null };
+/** The picture before this one (for Undo), this one and the next. Each takes
+    several megabytes, so no more than that. */
+const KEPT = 3;
 
-/** Loads `url`. The answer always belongs to the `url` of this very render: a
-    late picture for another one is never returned. */
-export function useImage(url: string): { picture: Picture; retry: () => void } {
-  const [state, setState] = useState<{ url: string; picture: Picture }>({ url, picture: LOADING });
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let alive = true;
-    const done = (picture: Picture) => { if (alive) setState({ url, picture }); };
+function load(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
     const img = new Image();
-    done(LOADING);
-    img.onload = () => done({ status: "ready", img });
-    img.onerror = () => done({ status: "failed", img: null });
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(url));
     img.src = url;
-    return () => { alive = false; };
-  }, [url, attempt]);
+  });
+}
+
+/** Loads `url`; a late picture for another one is never returned. `ahead` loads
+    the one that is likely to come next. Null: no picture is needed. */
+export function useImage(url: string | null): { picture: Picture; retry: () => void; ahead: (url: string) => void } {
+  const { answer, retry, ahead } = useFetched(url, () => load(url!), KEPT);
   return {
-    picture: state.url === url ? state.picture : LOADING,
-    retry: () => setAttempt((n) => n + 1),
+    picture: answer.status === "ready" ? { status: "ready", img: answer.value } : { status: answer.status, img: null },
+    retry,
+    ahead: (next) => ahead(next, () => load(next)),
   };
 }

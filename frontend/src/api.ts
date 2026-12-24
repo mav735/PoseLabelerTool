@@ -1,4 +1,7 @@
-import type { Action, DatasetInfo, Instance, JobInfo, Kpt, LabelPayload, Task } from "./types";
+import type {
+  Action, CheckInfo, CheckRow, DatasetInfo, GalleryItem, ImageStatus, Instance, JobInfo, Kpt, LabelPayload,
+  Order, PredPerson, QualityInfo, Queue, Task,
+} from "./types";
 
 export type Leased = LabelPayload & { lease_id: number };
 /** `held`: images of this task that other people have open right now. */
@@ -59,8 +62,13 @@ export function login(username: string) {
   return post<{ user_id: number; username: string }>("/api/login", { username });
 }
 
-export function lease(dataset: string, task: Task, user_id: number) {
-  return post<LeaseResp>("/api/lease", { dataset, task, user_id }, SLOW_MS);
+export function lease(dataset: string, queue: Queue, user_id: number) {
+  return post<LeaseResp>("/api/lease", { dataset, ...queue, user_id }, SLOW_MS);
+}
+
+/** Leases one particular image, also a reviewed one. 409: somebody else has it open. */
+export function openImage(dataset: string, stem: string, user_id: number) {
+  return post<Leased>("/api/open", { dataset, stem, user_id });
 }
 
 export function isLeased(r: LeaseResp): r is Leased {
@@ -75,15 +83,16 @@ export function heartbeat(lease_id: number) {
 /** Pixel coordinates. `src` and `box` as in InstanceIn in backend/app/schemas.py. */
 export interface SubmitInstance { kpts: Kpt[]; box?: [number, number, number, number] | null; src?: number | null; }
 
+/** Without `task` the image was opened by itself, and `next` is always null. */
 export function submit(body: {
-  dataset: string; stem: string; task: Task; user_id: number; action: Action;
-  instances?: SubmitInstance[];
+  dataset: string; stem: string; task?: Task; order?: Order; user_id: number; action: Action;
+  version?: string; instances?: SubmitInstance[]; comment?: string;
 }) {
   return post<{ next: Leased | null; held?: number }>("/api/submit", body);
 }
 
 /** Reverts this user's latest action and leases that image again. 404: nothing to undo. */
-export function undo(body: { dataset: string; task: Task; user_id: number; lease_id?: number }) {
+export function undo(body: { dataset: string; task?: Task; order?: Order; user_id: number; lease_id?: number }) {
   return post<Leased & { undone: Action }>("/api/undo", body);
 }
 
@@ -106,7 +115,8 @@ export function getLabel(dataset: string, stem: string) {
 }
 
 export function stats(dataset: string, task: Task) {
-  return request<{ total: number; done: number; leased: number; todo: number }>(
+  // disputed: how many of the todo ones the last pass of a model disagreed with.
+  return request<{ total: number; done: number; leased: number; todo: number; unsure: number; disputed: number }>(
     `/api/stats?dataset=${q(dataset)}&task=${task}`, undefined, SLOW_MS);
 }
 
@@ -115,9 +125,64 @@ export function listModels() {
 }
 
 /** Pixel coordinates. Rejects on failure: "the model failed" is not "the model saw nobody". */
-export async function getPred(dataset: string, stem: string, model: string): Promise<{ kpts: Kpt[] }[]> {
+export async function getPred(dataset: string, stem: string, model: string): Promise<PredPerson[]> {
   if (!model) return [];
   return request(`/api/pred/${q(stem)}?dataset=${q(dataset)}&model=${q(model)}`, undefined, SLOW_MS);
+}
+
+export interface GalleryQuery {
+  /** "" for everything that is not in the trash. */
+  status?: ImageStatus | "";
+  /** Only images whose latest decision is by this user, or is this action. */
+  user_id?: number; action?: Action | "";
+  /** Part of a file name. */
+  q?: string;
+  sort?: "name" | "recent" | "disputed";
+  offset?: number; limit?: number;
+}
+
+export function listImages(dataset: string, query: GalleryQuery = {}) {
+  const params = Object.entries({ dataset, ...query })
+    .filter(([, v]) => v !== undefined && v !== "").map(([k, v]) => `${k}=${q(String(v))}`);
+  return request<{ total: number; items: GalleryItem[] }>(`/api/images?${params.join("&")}`, undefined, SLOW_MS);
+}
+
+/** Everybody who has decided about an image of this dataset, by name. */
+export function listReviewers(dataset: string) {
+  return request<{ user_id: number; username: string }[]>(`/api/reviewers?dataset=${q(dataset)}`);
+}
+
+/** A small picture, also for an image in the trash. */
+export function thumbUrl(dataset: string, stem: string): string {
+  return `/api/thumb/${q(stem)}?dataset=${q(dataset)}`;
+}
+
+export function getQuality(dataset: string) {
+  return request<QualityInfo>(`/api/quality?dataset=${q(dataset)}`, undefined, SLOW_MS);
+}
+
+export function setCheckShare(dataset: string, share: number) {
+  return post<{ ok: boolean }>("/api/quality", { dataset, share });
+}
+
+/** All second looks that need somebody to settle them, oldest first. */
+export async function listDisputes(dataset: string): Promise<CheckRow[]> {
+  const all: CheckRow[] = [];
+  for (;;) {
+    const { total, items } = await request<{ total: number; items: CheckRow[] }>(
+      `/api/checks?dataset=${q(dataset)}&status=disputed&offset=${all.length}`);
+    all.push(...items);
+    if (items.length === 0 || all.length >= total) return all;
+  }
+}
+
+export function getCheck(id: number) {
+  return request<CheckInfo>(`/api/checks/${id}`);
+}
+
+/** "second" makes the second answer the label. Both can be taken back with undo, without a task. */
+export function settleCheck(id: number, user_id: number, choice: "first" | "second") {
+  return post<{ ok: boolean }>(`/api/checks/${id}/settle`, { user_id, choice });
 }
 
 export function startJob(dataset: string, type: "oracle" | "dedup", params: Record<string, unknown>) {

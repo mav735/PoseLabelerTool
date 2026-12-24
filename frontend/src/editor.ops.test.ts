@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
-  addPrediction, changePerson, isChanged, placeKpt, removePerson, skipKpt, startAdd, stepBack, stopAdd,
-  takePrediction, toSubmit, ADD_ORDER, type Box, type Doc, type EInstance,
+  addPerson, changePerson, isChanged, placeKpt, removePerson, skipKpt, startAdd, stepBack, stopAdd,
+  toSubmit, ADD_ORDER, type Box, type Doc, type EInstance,
 } from "./editor";
 import { begin, commit, undo } from "./history";
 
@@ -14,7 +14,7 @@ function person(id: number, box: Box, src?: number): EInstance {
     kpts: Array.from({ length: 15 }, (_, i) => ({ x: x1 + (x2 - x1) * i / 14, y: y1 + (y2 - y1) * i / 14, v: 2 })),
   };
 }
-const doc = (...people: EInstance[]): Doc => ({ people, used: [], add: null });
+const doc = (...people: EInstance[]): Doc => ({ people, add: null });
 const A = person(0, [100, 100, 200, 300], 0);
 const B = person(1, [300, 100, 400, 300], 1);
 
@@ -52,15 +52,15 @@ describe("adding a person", () => {
   it("writes to its own person whatever joins the list meanwhile", () => {
     let d = placeKpt(startAdd(doc(A)), 500, 50, W, H);
     const own = d.add!.id;
-    d = addPrediction(d, person(0, [10, 10, 60, 90])).doc;
+    d = addPerson(d, person(0, [10, 10, 60, 90])).doc;
     d = placeKpt(d, 510, 80, W, H);
     expect(d.people.find((i) => i.id === own)!.kpts[1]).toEqual({ x: 510, y: 80, v: 2 });
     expect(d.people[2].kpts).toEqual(person(0, [10, 10, 60, 90]).kpts);
     expect(d.people[0]).toBe(A);
   });
 
-  it("never shares an id with a prediction added before the first point", () => {
-    const d = placeKpt(addPrediction(startAdd(doc(A)), B).doc, 5, 5, W, H);
+  it("never shares an id with somebody added before the first point", () => {
+    const d = placeKpt(addPerson(startAdd(doc(A)), B).doc, 5, 5, W, H);
     expect(new Set(d.people.map((i) => i.id)).size).toBe(3);
   });
 
@@ -68,7 +68,14 @@ describe("adding a person", () => {
     const d = placeKpt(startAdd(doc(A)), 500, 50, W, H);
     expect(removePerson(d, d.add!.id)).toEqual(doc(A));
     expect(removePerson(d, A.id).add).not.toBeNull();
-    expect(removePerson(startAdd(doc(A)), 1)).toEqual(doc(A)); // no point placed yet
+    const started = startAdd(doc(A));
+    expect(removePerson(started, started.add!.id)).toEqual(doc(A)); // no point placed yet
+  });
+
+  it("never gives the id of somebody who was deleted to the next one", () => {
+    const first = addPerson(doc(A), B);
+    expect(addPerson(removePerson(first.doc, first.id), B).id).not.toBe(first.id);
+    expect(addPerson(doc(), B).id).not.toBe(A.id);      // A was in the label file
   });
 
   it("steps back one point at a time", () => {
@@ -96,11 +103,15 @@ describe("adding a person", () => {
     h = stopAdd(h);
     expect(h.now.add).toBeNull();
     expect(h.now.people).toHaveLength(1);
-    expect(undo(h).now.add).toEqual({ id: 0, idx: 0 });
+    expect(undo(h).now.add).toEqual({ id: h.now.people[0].id, idx: 0 });
   });
 });
 
 describe("changing the document", () => {
+  it("addPerson takes the pose and the box, but no row", () => {
+    const { doc: d, id } = addPerson(doc(A), B);
+    expect(d.people).toEqual([A, { id, kpts: B.kpts, box: B.box }]);
+  });
   it("changePerson leaves the others, and an unchanged document, untouched", () => {
     const d = doc(A, B);
     const out = changePerson(d, 1, (i) => ({ ...i, box: [0, 0, 9, 9] }));
@@ -113,34 +124,6 @@ describe("changing the document", () => {
     expect(isChanged([A, B], [A, B])).toBe(false);
     expect(isChanged([A], [A, B])).toBe(true);
     expect(isChanged([A, { ...B }], [A, B])).toBe(true);
-  });
-});
-
-describe("using a prediction", () => {
-  const nearA = person(0, [105, 105, 205, 305]), nearB = person(1, [290, 100, 395, 300]);
-  const alone = person(2, [500, 100, 560, 200]);
-
-  it("replaces the selected person with the best overlap and keeps their row", () => {
-    const r = takePrediction(doc(A, B), [nearB, nearA, alone], 0);
-    if ("why" in r) throw new Error(r.why);
-    expect(r.id).toBe(0);
-    expect(r.doc.people[0]).toEqual({ id: 0, src: 0, kpts: nearA.kpts, box: nearA.box });
-    expect(r.doc.used).toEqual([0]);
-  });
-  it("does not put a neighbour's prediction on the selected person", () => {
-    const C = person(2, [190, 100, 300, 300]); // touches both
-    expect(takePrediction(doc(A, B, C), [nearB], 2)).toHaveProperty("why");
-  });
-  it("adds the only prediction that matches nobody", () => {
-    const r = takePrediction(doc(A, B), [nearA, nearB, alone], null);
-    if ("why" in r) throw new Error(r.why);
-    expect(r.doc.people[2]).toMatchObject({ id: 2, kpts: alone.kpts });
-    expect(r.doc.people[2].src).toBeUndefined();
-  });
-  it("says why when it is not clear which one to use", () => {
-    expect(takePrediction(doc(), [nearA, nearB], null)).toEqual({ why: expect.stringContaining("2 predictions") });
-    expect(takePrediction(doc(A), [nearA], null)).toHaveProperty("why");
-    expect(takePrediction(doc(A), [], 0)).toHaveProperty("why");
   });
 });
 

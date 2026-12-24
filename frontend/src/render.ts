@@ -1,15 +1,18 @@
-import { ABSENT_COLOR, GT_COLOR, KPT_NAMES, KPT_SIDE, PRED_COLOR, SIDE_COLORS, SKELETON } from "./constants";
+import { ABSENT_COLOR, GT_COLOR, KPT_FULL_NAMES, KPT_NAMES, KPT_SIDE, PRED_COLOR, SIDE_COLORS, SKELETON } from "./constants";
 import type { Box, EInstance } from "./editor";
-import { iou, isUnplaced, type Sel } from "./hits";
+import { dotRadius, isUnplaced, type Sel } from "./hits";
+import { FEW, type Suggestions } from "./suggest";
 import { imageToScreen, type Transform } from "./transform";
-import type { Instance, View } from "./types";
-
-export interface Scene { gt: EInstance[]; pred: EInstance[]; imgW: number; imgH: number; }
+import type { Instance } from "./types";
 
 export const SEL_BOX_COLOR = "rgb(45,212,191)";
 const OUTLINE = "rgba(0,0,0,0.75)";
+/** Under thin dashes, which a full outline would swallow. */
+const SHADE = "rgba(0,0,0,0.4)";
 /** Strength of everybody else while one person is selected. */
 const DIM = 0.4;
+/** Strength of somebody only the model sees, next to that of a label. */
+const PALE = 0.65;
 
 /** The label file's people in pixels. Their ids are their places in the list. */
 export function denormGT(instances: Instance[], w: number, h: number): EInstance[] {
@@ -22,13 +25,6 @@ export function denormGT(instances: Instance[], w: number, h: number): EInstance
       (inst.cx + inst.w / 2) * w, (inst.cy + inst.h / 2) * h,
     ],
   }));
-}
-
-/** Small people get small dots, or the dots would cover the pose. */
-export function dotRadius(box: Box | null, scale: number): number {
-  if (!box) return 4;
-  const size = Math.max(box[2] - box[0], box[3] - box[1]) * scale;
-  return Math.min(4.5, Math.max(2, size / 60));
 }
 
 type Ctx = CanvasRenderingContext2D;
@@ -87,6 +83,20 @@ interface Style {
   handles: boolean;
 }
 
+const FONT = '11px "Geist Mono Variable", ui-monospace, Consolas, monospace';
+
+/** Beside a point, on its right unless `left`. */
+function writeName(ctx: Ctx, name: string, p: Pt, r: number, color: string, left = false) {
+  const x = left ? p.x - r - 4 : p.x + r + 4;
+  ctx.font = FONT;
+  ctx.textBaseline = "middle";
+  ctx.textAlign = left ? "right" : "left";
+  ctx.lineWidth = 3; ctx.lineJoin = "round"; ctx.strokeStyle = OUTLINE;
+  ctx.strokeText(name, x, p.y);
+  ctx.fillStyle = color;
+  ctx.fillText(name, x, p.y);
+}
+
 function drawPerson(ctx: Ctx, t: Transform, inst: EInstance, s: Style) {
   const r = dotRadius(inst.box, t.scale);
   const at = inst.kpts.map((k) => imageToScreen(t, k.x, k.y));
@@ -111,55 +121,167 @@ function drawPerson(ctx: Ctx, t: Transform, inst: EInstance, s: Style) {
   if (s.handles && inst.box) drawHandles(ctx, t, inst.box);
 
   if (s.names) {
-    ctx.font = '11px "Geist Mono Variable", ui-monospace, Consolas, monospace';
-    ctx.textBaseline = "middle";
-    ctx.lineWidth = 3; ctx.strokeStyle = OUTLINE;
-    inst.kpts.forEach((kp, k) => {
-      if (kp.v === 0) return;
-      ctx.strokeText(KPT_NAMES[k], at[k].x + r + 4, at[k].y);
-      ctx.fillStyle = SIDE_COLORS[KPT_SIDE[k]];
-      ctx.fillText(KPT_NAMES[k], at[k].x + r + 4, at[k].y);
-    });
+    inst.kpts.forEach((kp, k) => { if (kp.v > 0) writeName(ctx, KPT_NAMES[k], at[k], r, SIDE_COLORS[KPT_SIDE[k]]); });
   }
   ctx.globalAlpha = 1;
 }
 
-/** Predictions first, then the labels, the selected person last, on top. */
-function drawPeople(ctx: Ctx, t: Transform, gt: EInstance[], pred: EInstance[], sel: Sel | null,
-                    names: boolean, editing: boolean, handles = editing) {
-  const chosen = gt.find((i) => i.id === sel?.id) ?? null;
-  const show = (inst: EInstance, isGt: boolean) => {
-    const selected = inst === chosen;
-    const strong = !chosen || selected || (!isGt && iou(chosen.box, inst.box) > 0.3);
+// ── What the model suggests ───────────────────────────────────────────────
+
+/** Dashed, so that it can never be taken for a label. */
+function dashed(ctx: Ctx, trace: () => void, color = PRED_COLOR) {
+  ctx.setLineDash([5, 4]);
+  for (const [c, w] of [[SHADE, 3], [color, 1.5]] as const) {
+    ctx.strokeStyle = c; ctx.lineWidth = w;
+    trace();
+  }
+  ctx.setLineDash([]);
+}
+
+function line(ctx: Ctx, a: Pt, b: Pt) {
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+}
+
+/** Somebody only the model sees. */
+function drawExtra(ctx: Ctx, t: Transform, inst: EInstance, alpha: number) {
+  const r = dotRadius(inst.box, t.scale) * 0.8;
+  const at = inst.kpts.map((k) => imageToScreen(t, k.x, k.y));
+  ctx.globalAlpha = alpha;
+  if (inst.box) {
+    const a = imageToScreen(t, inst.box[0], inst.box[1]), b = imageToScreen(t, inst.box[2], inst.box[3]);
+    dashed(ctx, () => ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y));
+  }
+  dashed(ctx, () => {
+    for (const [a, b] of SKELETON) if (inst.kpts[a].v > 0 && inst.kpts[b].v > 0) line(ctx, at[a], at[b]);
+  });
+  inst.kpts.forEach((k, i) => { if (k.v > 0) { disc(ctx, at[i], r + 1, OUTLINE); disc(ctx, at[i], r, PRED_COLOR); } });
+  ctx.globalAlpha = 1;
+}
+
+function diamond(ctx: Ctx, p: Pt, r: number) {
+  for (const [color, width] of [[OUTLINE, 3.5], [PRED_COLOR, 1.5]] as const) {
+    ctx.strokeStyle = color; ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - r); ctx.lineTo(p.x + r, p.y); ctx.lineTo(p.x, p.y + r); ctx.lineTo(p.x - r, p.y);
+    ctx.closePath(); ctx.stroke();
+  }
+}
+
+/** Where the model has the points it disagrees about, each tied to the labelled one. */
+function drawPoints(ctx: Ctx, t: Transform, inst: EInstance, points: number[], pred: EInstance, alpha: number, names: boolean) {
+  const r = dotRadius(inst.box, t.scale), size = r + 2;
+  ctx.globalAlpha = alpha;
+  for (const k of points) {
+    const from = inst.kpts[k], b = imageToScreen(t, pred.kpts[k].x, pred.kpts[k].y);
+    if (from.v === 0) {
+      diamond(ctx, b, size);
+      if (names) writeName(ctx, KPT_NAMES[k], b, size, PRED_COLOR);
+      continue;
+    }
+    const a = imageToScreen(t, from.x, from.y), d = Math.hypot(b.x - a.x, b.y - a.y);
+    const apart = d > r + 1 + size;
+    if (apart) { // from the edge of the dot to the edge of the diamond
+      const part = (s: number) => ({ x: a.x + (b.x - a.x) * s / d, y: a.y + (b.y - a.y) * s / d });
+      dashed(ctx, () => line(ctx, part(r + 1), part(d - size)));
+    }
+    diamond(ctx, b, size);
+    if (!apart) drawDot(ctx, a, r, from.v, SIDE_COLORS[KPT_SIDE[k]]); // never under its own diamond
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── The whole picture ─────────────────────────────────────────────────────
+
+export interface Scene {
+  people: EInstance[];
+  /** Null: not shown. */
+  suggestions?: Suggestions | null;
+  /** The labelled person or the suggested one, and their point. */
+  sel?: Sel | null;
+  names?: boolean;
+  /** With nobody selected: the ones it is about. The others are dimmed. */
+  about?: ReadonlySet<number> | null;
+  /** Absent points can be grabbed, so they are shown too. */
+  editing?: boolean;
+  /** The box of the selected person can be dragged right now. */
+  handles?: boolean;
+}
+
+/** One set of labels, and on it only what the model would change. The selected
+    person is drawn last, on top. */
+export function drawScene(ctx: Ctx, t: Transform, {
+  people, suggestions = null, sel = null, names = false, about = null, editing = false, handles = false,
+}: Scene) {
+  const extra = suggestions?.extra ?? [];
+  const chosen = [...people, ...extra].find((i) => i.id === sel?.id) ?? null;
+  const strength = (inst: EInstance) => (chosen ? inst === chosen : !about || about.has(inst.id)) ? 1 : DIM;
+
+  for (const inst of extra) drawExtra(ctx, t, inst, inst === chosen ? 1 : PALE * strength(inst));
+  const show = (inst: EInstance) => drawPerson(ctx, t, inst, {
+    color: GT_COLOR, sideLines: true, selected: inst === chosen, alpha: strength(inst),
+    k: inst === chosen && sel ? sel.k : -1, names: names && strength(inst) === 1,
+    absent: editing, handles: handles && inst === chosen,
+  });
+  for (const inst of people) if (inst !== chosen) show(inst);
+  if (chosen && people.includes(chosen)) show(chosen);
+  for (const inst of people) {
+    const v = suggestions?.verdicts.get(inst.id);
+    if (v?.kind === "points") drawPoints(ctx, t, inst, v.points, v.pred, strength(inst), names);
+  }
+}
+
+/** The model's own poses, in place of the labels. */
+export function drawModel(ctx: Ctx, t: Transform, preds: EInstance[], names = false) {
+  for (const inst of preds) {
     drawPerson(ctx, t, inst, {
-      color: isGt ? GT_COLOR : PRED_COLOR, sideLines: isGt, selected,
-      alpha: strong ? 1 : DIM, k: selected && sel ? sel.k : -1,
-      // Two sets of names on nearly the same points would be unreadable.
-      names: names && strong && (isGt || gt.length === 0), absent: editing && isGt, handles: handles && selected,
+      color: PRED_COLOR, sideLines: false, selected: false, alpha: 1, k: -1, names, absent: false, handles: false,
     });
-  };
-  for (const i of pred) show(i, false);
-  for (const i of gt) if (i !== chosen) show(i, true);
-  if (chosen) show(chosen, true);
+  }
 }
 
-/** `handles`: the box of the selected person can be dragged right now. */
-export function drawEditor(ctx: Ctx, t: Transform, gt: EInstance[], pred: EInstance[],
-                           sel: Sel | null, names = false, handles = true) {
-  drawPeople(ctx, t, gt, pred, sel, names, true, handles);
+// ── Two answers side by side ──────────────────────────────────────────────
+
+/** Somebody two answers do not agree about: their places in this answer and in
+    the other one (null: not there), and the points that differ. */
+export interface Apart { own: number | null; other: number | null; points: number[]; }
+
+/** Everything that differs is white: solid where this answer has it, dashed where the other one does. */
+const APART = "rgb(255,255,255)";
+
+/** One of two answers. `at`: the difference to look at; null for all of them. */
+export function drawAnswer(ctx: Ctx, t: Transform, people: EInstance[], others: EInstance[], apart: Apart[], at: number | null) {
+  const shown = at === null ? apart : apart.slice(at, at + 1);
+  const own = shown.flatMap((d) => d.own ?? []);
+  drawScene(ctx, t, { people, about: apart.length ? new Set(own) : null, sel: at !== null && own.length ? { id: own[0], k: -1 } : null });
+  for (const d of shown) {
+    const here = people[d.own ?? -1], there = others[d.other ?? -1];
+    // Among several people, rings on a whole pose would only hide it.
+    const whole = !there || (shown.length > 1 && d.points.length > FEW);
+    if (here && there && !whole) drawApart(ctx, t, here, there, d.points, shown.length === 1);
+    else if (here?.box) drawBox(ctx, t, here.box, APART, 2);
+    else if (there?.box) {
+      const a = imageToScreen(t, there.box[0], there.box[1]), b = imageToScreen(t, there.box[2], there.box[3]);
+      dashed(ctx, () => ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y), APART);
+    }
+  }
 }
 
-export const VIEWS = ["GT", "PRED", "Both", "Image"];
-
-/** What a view shows; the last one is the bare picture. */
-export function inView(scene: Scene, view: View): { gt: EInstance[]; pred: EInstance[] } {
-  return {
-    gt: view === 0 || view === 2 ? scene.gt : [],
-    pred: view === 1 || view === 2 ? scene.pred : [],
-  };
-}
-
-export function drawOverlay(ctx: Ctx, t: Transform, scene: Scene, view: View, sel: Sel | null = null, names = false) {
-  const { gt, pred } = inView(scene, view);
-  drawPeople(ctx, t, gt, pred, sel, names, false);
+function drawApart(ctx: Ctx, t: Transform, here: EInstance, there: EInstance, points: number[], names: boolean) {
+  const r = dotRadius(here.box, t.scale) * 1.4 + 2, few = points.length <= FEW;
+  for (const k of points) {
+    const mine = here.kpts[k], theirs = there.kpts[k];
+    const a = imageToScreen(t, mine.x, mine.y), b = imageToScreen(t, theirs.x, theirs.y);
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    // Of a whole pose the way of every point would only be a tangle.
+    if (theirs.v > 0 && (few || mine.v === 0)) {
+      dashed(ctx, () => { ctx.beginPath(); ctx.arc(b.x, b.y, r, 0, Math.PI * 2); ctx.stroke(); }, APART);
+      if (mine.v > 0 && d > 2 * r) {
+        const part = (s: number) => ({ x: a.x + (b.x - a.x) * s / d, y: a.y + (b.y - a.y) * s / d });
+        dashed(ctx, () => line(ctx, part(r), part(d - r)), APART);
+      }
+    }
+    if (mine.v > 0) { ring(ctx, a, r, 4, OUTLINE); ring(ctx, a, r, 2, APART); }
+    // Away from the line to the other place.
+    if (names && few) writeName(ctx, KPT_FULL_NAMES[k], mine.v > 0 ? a : b, r, APART, mine.v > 0 && theirs.v > 0 && b.x > a.x);
+  }
 }

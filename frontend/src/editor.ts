@@ -1,6 +1,6 @@
 import type { SubmitInstance } from "./api";
 import { FLIP_IDX, NUM_KPTS, SKELETON } from "./constants";
-import { iou, isUnplaced, type Handle } from "./hits";
+import { isUnplaced, type Handle } from "./hits";
 import type { History } from "./history";
 
 export interface EKpt { x: number; y: number; v: number; }
@@ -20,8 +20,6 @@ export interface AddState { id: number; idx: number; }
 /** Everything the editor changes and undo brings back. */
 export interface Doc {
   people: EInstance[];
-  /** Predictions already taken over into `people`. */
-  used: number[];
   add: AddState | null;
 }
 
@@ -179,12 +177,19 @@ export function removePerson(doc: Doc, id: number): Doc {
   return { ...doc, people, add };
 }
 
-function newId(doc: Doc): number {
-  return 1 + Math.max(-1, doc.add?.id ?? -1, ...doc.people.map((i) => i.id));
+/** Beyond the rows of any label file, and never the id of somebody who was deleted:
+    the suggestions would take the one for the other. */
+let lastId = 1_000_000;
+const newId = () => ++lastId;
+
+/** Somebody who is complete already, at the end of the list. */
+export function addPerson(doc: Doc, { kpts, box }: Pick<EInstance, "kpts" | "box">): { doc: Doc; id: number } {
+  const id = newId();
+  return { doc: { ...doc, people: [...doc.people, { id, kpts, box }] }, id };
 }
 
 export function startAdd(doc: Doc): Doc {
-  return doc.add ? doc : { ...doc, add: { id: newId(doc), idx: 0 } };
+  return doc.add ? doc : { ...doc, add: { id: newId(), idx: 0 } };
 }
 
 function nextStep({ id, idx }: AddState): AddState | null {
@@ -225,43 +230,10 @@ export function stepBack(doc: Doc, W: number, H: number): Doc {
 export function stopAdd(h: History<Doc>): History<Doc> {
   if (!h.now.add) return h;
   const prev = h.past[h.past.length - 1];
-  if (prev && !prev.add && prev.people === h.now.people && prev.used === h.now.used) {
+  if (prev && !prev.add && prev.people === h.now.people) {
     return { ...h, past: h.past.slice(0, -1), now: prev, tag: null };
   }
   return { ...h, now: { ...h.now, add: null }, tag: null };
-}
-
-// ── Predictions ───────────────────────────────────────────────────────────
-
-export function addPrediction(doc: Doc, pred: EInstance): { doc: Doc; id: number } {
-  const id = newId(doc);
-  const inst: EInstance = { id, kpts: pred.kpts, box: pred.box };
-  return { doc: { ...doc, people: [...doc.people, inst], used: [...doc.used, pred.id] }, id };
-}
-
-const SAME_PERSON = 0.3;
-
-/** Puts the prediction that overlaps person `id` best in their place. With nobody
-    selected, adds the one prediction that matches nobody. Otherwise says why not. */
-export function takePrediction(doc: Doc, preds: EInstance[], id: number | null): { doc: Doc; id: number } | { why: string } {
-  if (preds.length === 0) return { why: "There is no prediction to use." };
-  const person = doc.people.find((i) => i.id === id);
-  if (!person) {
-    const free = preds.filter((p) => doc.people.every((i) => iou(i.box, p.box) < SAME_PERSON));
-    if (free.length === 1) return addPrediction(doc, free[0]);
-    return {
-      why: free.length === 0
-        ? "Every prediction matches somebody already. Select a person to replace them."
-        : `${free.length} predictions match nobody. Add the right one from the list.`,
-    };
-  }
-  const score = (p: EInstance) => iou(person.box, p.box);
-  // A neighbour's prediction overlaps this person too, but overlaps the neighbour more.
-  const mine = preds.filter((p) => score(p) > 0 && doc.people.every((i) => iou(i.box, p.box) <= score(p)));
-  if (mine.length === 0) return { why: "No prediction overlaps this person." };
-  const best = mine.reduce((a, b) => score(b) > score(a) ? b : a);
-  const next = changePerson(doc, person.id, (i) => ({ ...i, kpts: best.kpts, box: best.box }));
-  return { doc: { ...next, used: [...doc.used, best.id] }, id: person.id };
 }
 
 // ── Saving ────────────────────────────────────────────────────────────────

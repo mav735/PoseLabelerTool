@@ -85,6 +85,12 @@ def parse_label(text: str) -> list:
     return [row.inst for row in parse_rows(text) if row.inst is not None]
 
 
+def in_pixels(text: str, w: int, h: int) -> list[dict]:
+    """The people of a label file, with `bbox` as (cx, cy, w, h)."""
+    return [{"bbox": (i.cx * w, i.cy * h, i.w * w, i.h * h),
+             "kpts": [(k.x * w, k.y * h, k.v) for k in i.kpts]} for i in parse_label(text)]
+
+
 def describe(rows: list, readable: bool) -> str | None:
     """What is wrong with the rows that can be read, or with those that cannot."""
     bad = [f"row {n} {row.problem}" for n, row in enumerate(rows, 1)

@@ -1,8 +1,10 @@
+import datetime
 import os
 import anyio
 import httpx
 import pytest
 from PIL import Image as PILImage
+from sqlalchemy import text
 import app.deps as deps
 import app.main as main
 from app import fswriter
@@ -179,15 +181,19 @@ async def _user(c, name):
     return (await c.post("/api/login", json={"username": name})).json()["user_id"]
 
 
-async def _lease(c, uid, task="all", dataset=DATASET):
+async def _lease(c, uid, task="all", dataset=DATASET, **more):
     return (await c.post("/api/lease", json={
-        "dataset": dataset, "task": task, "user_id": uid})).json()
+        "dataset": dataset, "task": task, "user_id": uid, **more})).json()
+
+
+async def _open(c, uid, stem):
+    return await c.post("/api/open", json={"dataset": DATASET, "stem": stem, "user_id": uid})
 
 
 async def _submit(c, uid, stem, action, **more):
     return await c.post("/api/submit", json={
-        "dataset": DATASET, "stem": stem, "task": "all", "user_id": uid,
-        "action": action, **more})
+        "dataset": DATASET, "stem": stem, "task": "all", "user_id": uid, "action": action,
+        **more})
 
 
 @pytest.mark.anyio
@@ -195,7 +201,8 @@ async def test_an_unknown_user_is_401_and_touches_nothing(client, env):
     before = (env / "labels" / "100.txt").read_bytes()
     async with client as c:
         for path, body in (
-                ("lease", {}), ("undo", {}), ("submit", {"stem": "100", "action": "clear"})):
+                ("lease", {}), ("undo", {}), ("open", {"stem": "100"}),
+                ("submit", {"stem": "100", "action": "clear"})):
             r = await c.post(f"/api/{path}", json={
                 "dataset": DATASET, "task": "all", "user_id": 999, **body})
             assert (r.status_code, r.json()["detail"]) == (401, "unknown user")
@@ -303,8 +310,7 @@ async def test_lease_gives_the_users_own_image_back_after_a_reload(client):
     async with client as c:
         uid = await _user(c, "anna")
         first = await _lease(c, uid)
-        again = await _lease(c, uid)
-        assert (again["stem"], again["lease_id"]) == (first["stem"], first["lease_id"])
+        assert (await _lease(c, uid))["stem"] == first["stem"]
         # Two tabs: a submit moves on to a new image, never to the other tab's.
         assert (await _lease(c, uid, task="model"))["stem"] == "200"
         r = await _submit(c, uid, "100", "keep")
@@ -338,6 +344,195 @@ async def test_a_full_disk_is_explained(client, monkeypatch):
         monkeypatch.setattr(fswriter, "append_keep", full_disk)
         r = await _submit(c, uid, "100", "keep")
         assert r.status_code == 500 and "No space left on device" in r.json()["detail"]
+
+
+def _add_images(env, *stems):
+    for stem in stems:
+        PILImage.new("RGB", (64, 32)).save(env / "images" / f"{stem}.jpg")
+
+
+@pytest.mark.anyio
+async def test_every_image_of_a_queue_comes_with_the_one_after_it(client, env):
+    _add_images(env, "300", "400")
+    async with client as c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        anna = await _user(c, "anna")
+        first = await _lease(c, anna)
+        assert (first["stem"], first["ahead"]) == (
+            "100", {"stem": "200", "width": 640, "height": 640})
+        again = await _lease(c, anna)                        # a page reload
+        assert (again["stem"], again["ahead"]) == (first["stem"], first["ahead"])
+        nxt = (await _submit(c, anna, "100", "keep")).json()["next"]
+        assert (nxt["stem"], nxt["ahead"]) == ("200", {"stem": "300", "width": 64, "height": 32})
+        r = (await c.post("/api/undo", json={
+            "dataset": DATASET, "task": "all", "user_id": anna,
+            "lease_id": nxt["lease_id"]})).json()
+        assert (r["stem"], r["ahead"]["stem"]) == ("100", "200")
+        # Boris needs an image, not a picture in advance; anna's goes on from there.
+        boris = await _user(c, "boris")
+        assert [(await _lease(c, boris, task=t))["stem"] for t in ("all", "model")] == ["300", "200"]
+        nxt = (await _submit(c, anna, "100", "keep")).json()["next"]
+        assert (nxt["stem"], nxt["ahead"]) == ("400", None)
+
+
+@pytest.mark.anyio
+async def test_another_order_starts_afresh(client, env):
+    _add_images(env, "300", "400")
+    (env / "bad_labels.txt").write_text("300 0.5 x\n400 0.9 y\n")
+    async with client as c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        uid = await _user(c, "anna")
+        assert (await _lease(c, uid))["ahead"]["stem"] == "200"
+        nxt = (await _submit(c, uid, "100", "keep", order="disputed")).json()["next"]
+        assert (nxt["stem"], nxt["ahead"]["stem"]) == ("400", "300")
+        stats = (await c.get("/api/stats", params={"dataset": DATASET, "task": "all"})).json()
+        assert stats == {"total": 4, "done": 1, "leased": 1, "todo": 2, "unsure": 0, "disputed": 1}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("broken", ["acquire_ahead", "image_dims"])
+async def test_no_image_ahead_never_fails_an_answer(client, env, monkeypatch, broken):
+    _add_images(env, "300", "400")
+    async with client as c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        uid = await _user(c, "anna")
+        if broken == "acquire_ahead":
+            monkeypatch.setattr(main.leasing, broken,
+                                lambda session, *_a: session.execute(text("SELECT 1/0")))
+        else:
+            monkeypatch.setattr(main, broken, lambda *_a: 1 / 0)
+        first = await _lease(c, uid)
+        assert (first["stem"], first["ahead"]) == ("100", None)
+        r = await _submit(c, uid, "100", "keep")
+        assert r.status_code == 200
+        nxt = r.json()["next"]
+        assert (nxt["stem"], nxt["ahead"]) == ("200", None)
+        r = (await c.post("/api/undo", json={
+            "dataset": DATASET, "task": "all", "user_id": uid, "lease_id": nxt["lease_id"]})).json()
+        assert (r["stem"], r["ahead"]) == ("100", None)
+
+
+@pytest.mark.anyio
+async def test_an_image_ahead_without_a_file_is_passed_over(client, env):
+    _add_images(env, "300")
+    async with client as c:
+        await c.post("/api/scan", params={"dataset": DATASET})
+        (env / "images" / "200.jpg").unlink()
+        assert (await _lease(c, await _user(c, "anna")))["ahead"]["stem"] == "300"
+        stats = (await c.get("/api/stats", params={"dataset": DATASET, "task": "all"})).json()
+        assert stats["total"] == 2
+
+
+@pytest.mark.anyio
+async def test_a_file_that_comes_back_in_time_stays_in_the_queue(client, env, monkeypatch):
+    # Taken ahead by anna, then opened and dropped by boris, who takes it back
+    # while anna's request is still looking for the file.
+    real, looks = main.image_path, []
+
+    def late(*args):
+        path = real(*args)
+        if path.stem != "200":
+            return path
+        looks.append(path)
+        return env / "nothing" if len(looks) == 1 else path
+
+    async with client as c:
+        uid = await _user(c, "anna")
+        monkeypatch.setattr(main, "image_path", late)
+        assert (await _lease(c, uid))["ahead"]["stem"] == "200"
+    s = deps._session_factory()
+    try:
+        assert s.get(Image, (DATASET, "200")).deleted is False
+    finally:
+        s.close()
+
+
+@pytest.mark.anyio
+async def test_not_sure(client, env):
+    async with client as c:
+        anna, boris = await _user(c, "anna"), await _user(c, "boris")
+        p = await _lease(c, anna)
+        assert (p["prelabeled"], p["question"]) == (True, None)
+        assert (await _submit(c, anna, "100", "unsure", comment="x" * 501)).status_code == 422
+        r = await _submit(c, anna, "100", "unsure", comment="  a scarecrow? ")
+        assert r.json()["next"]["stem"] == "200"
+        assert (await _lease(c, boris))["stem"] is None            # not in the ordinary queue
+        p = await _lease(c, boris, task="unsure")
+        assert p["stem"] == "100"
+        assert (p["question"]["text"], p["question"]["user"]) == ("a scarecrow?", "anna")
+        datetime.datetime.fromisoformat(p["question"]["at"])
+        assert (await _submit(c, boris, "100", "keep", task="unsure")).json() == {
+            "next": None, "held": 0}
+        p = (await c.get("/api/label/100", params={"dataset": DATASET})).json()
+        assert (p["prelabeled"], p["question"]) == (False, None)
+
+
+@pytest.mark.anyio
+async def test_open_one_image(client, env):
+    before = (env / "labels" / "100.txt").read_bytes()
+    async with client as c:
+        anna, boris = await _user(c, "anna"), await _user(c, "boris")
+        await _lease(c, anna)
+        assert (await _submit(c, anna, "100", "keep")).json()["next"]["stem"] == "200"
+        assert [(await _open(c, boris, s)).status_code for s in ("999", "../x")] == [404, 400]
+        r = await _open(c, boris, "200")
+        assert (r.status_code, r.json()["detail"]) == (409, "anna is working on this image now")
+        r = await _open(c, boris, "100")
+        assert (r.status_code, r.json()["stem"], "ahead" in r.json()) == (200, "100", False)
+        assert (await _open(c, boris, "100")).status_code == 200            # in another tab
+        assert (await c.post("/api/heartbeat", json={"lease_id": r.json()["lease_id"]})).json()["ok"]
+
+        body = {"dataset": DATASET, "user_id": boris}
+        r = await c.post("/api/submit", json={**body, "stem": "100", "action": "clear"})
+        assert (r.status_code, r.json()) == (200, {"next": None})
+        assert (env / "labels" / "100.txt").read_bytes() == b""
+        r = await c.post("/api/submit", json={**body, "stem": "100", "action": "drop"})
+        assert r.status_code == 409 and "open it again" in r.json()["detail"]
+        r = (await c.post("/api/undo", json=body)).json()
+        assert (r["stem"], r["undone"], "ahead" in r) == ("100", "clear", False)
+        assert (env / "labels" / "100.txt").read_bytes() == before
+        r = await c.post("/api/submit", json={**body, "stem": "100", "action": "drop"})
+        assert r.status_code == 200
+        r = await _open(c, boris, "100")
+        assert (r.status_code, r.json()["detail"]) == (409, "this image was already dropped")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["keep", "clear", "edit", "unsure"])
+async def test_an_older_screen_of_the_same_user_overwrites_nothing(client, env, action):
+    label = env / "labels" / "100.txt"
+    async with client as c:
+        uid = await _user(c, "anna")
+        old = await _lease(c, uid)
+        new = (await _open(c, uid, "100")).json()                       # a second window
+        assert new["version"] == old["version"]
+        person = {"kpts": [[50.0, 60.0, 2]] * 15}
+        await _submit(c, uid, "100", "edit", instances=[person, person], version=new["version"])
+        saved = label.read_bytes()
+        assert (await _open(c, uid, "100")).status_code == 200          # to look at it again
+        r = await _submit(c, uid, "100", action, instances=[], version=old["version"])
+        assert r.status_code == 409 and "has changed since you opened it" in r.json()["detail"]
+        assert label.read_bytes() == saved
+        r = await _submit(c, uid, "100", "drop", version=old["version"])
+        assert r.status_code == 200
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("before, after", [(b"0 1", b"0 2"), (None, b""), (b"", None)])
+async def test_a_label_that_changed_on_disk_has_to_be_seen_first(client, env, before, after):
+    label = env / "labels" / "100.txt"
+
+    def put(data):
+        label.unlink(missing_ok=True) if data is None else label.write_bytes(data)
+    put(before)
+    async with client as c:
+        uid = await _user(c, "anna")
+        first = await _lease(c, uid)
+        put(after)
+        assert (await _submit(c, uid, "100", "keep", version=first["version"])).status_code == 409
+        again = await _lease(c, uid)            # still theirs, and as it is now
+        assert again["stem"] == "100" and again["version"] != first["version"]
+        assert (await _submit(c, uid, "100", "keep", version=again["version"])).status_code == 200
 
 
 @pytest.mark.anyio

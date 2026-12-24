@@ -9,15 +9,19 @@ export interface Camera { t: Transform; w: number; h: number; }
 
 /** A canvas showing an image of imgW x imgH with zoom and pan. It follows its
     container, is sharp on high-density screens, and calls `draw` whenever the
-    picture has to be painted again. */
-export function useViewport(imgW: number, imgH: number, draw: () => void, initial?: Camera) {
+    picture has to be painted again. `onMove`: somebody zoomed or moved it here. */
+export function useViewport(imgW: number, imgH: number, draw: () => void, initial?: Camera, onMove?: (camera: Camera) => void) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const camera = useRef<Camera>(initial ?? { t: { scale: 1, tx: 0, ty: 0 }, w: 0, h: 0 });
-  const latest = useRef({ imgW, imgH, draw });
-  latest.current = { imgW, imgH, draw };
+  const latest = useRef({ imgW, imgH, draw, onMove });
+  latest.current = { imgW, imgH, draw, onMove };
 
   const view = useMemo(() => {
-    const move = (t: Transform) => { camera.current = { ...camera.current, t }; latest.current.draw(); };
+    const move = (t: Transform) => {
+      camera.current = { ...camera.current, t };
+      latest.current.draw();
+      latest.current.onMove?.(camera.current);
+    };
     const dims = () => [camera.current.w, camera.current.h, latest.current.imgW, latest.current.imgH] as const;
     return {
       canvasRef,
@@ -40,7 +44,18 @@ export function useViewport(imgW: number, imgH: number, draw: () => void, initia
       pan: (dx: number, dy: number) => move(panBy(camera.current.t, dx, dy, ...dims())),
       fit: () => move(reset(...dims())),
       zoomTo: (box: Box) => move(zoomToBox(box, ...dims())),
+      /** The same part of the image as on another canvas, whatever their sizes. */
+      show(from: Camera) {
+        const { w, h } = camera.current;
+        camera.current = { t: resized(from.t, from, { w, h }, latest.current.imgW, latest.current.imgH), w, h };
+        latest.current.draw();
+      },
       isZoomed: () => isZoomed(camera.current.t, ...dims()),
+      /** When zoomed in, goes to where something has just changed; null: in several places. */
+      follow(box: Box | null) {
+        if (!isZoomed(camera.current.t, ...dims())) return;
+        move(box ? zoomToBox(box, ...dims()) : reset(...dims()));
+      },
       onWheel(e: WheelEvent) {
         const r = canvasRef.current!.getBoundingClientRect();
         const factor = e.deltaY < 0 ? WHEEL_STEP : 1 / WHEEL_STEP;
@@ -73,6 +88,9 @@ export function useViewport(imgW: number, imgH: number, draw: () => void, initia
 
   return view;
 }
+
+/** Presses that move less than this (screen px) are clicks. */
+export const CLICK_SLOP = 3;
 
 /** Keeps a drag going when the cursor leaves the canvas. */
 export function capture(e: PointerEvent): void {
